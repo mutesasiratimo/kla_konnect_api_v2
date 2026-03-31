@@ -1,0 +1,43 @@
+fastapi==0.111.1
+uvicorn[standard]==0.27.0
+starlette==0.37.2
+
+# Database
+databases
+asyncpg>=0.27.0
+aiosqlite==0.18.0
+SQLAlchemy==2.0.22
+alembic==1.11.1
+psycopg2-binary==2.9.9
+pydantic>=2.6.0
+pydantic-settings>=2.2.1
+
+# Auth / Security
+python-jose==3.3.0
+bcrypt==4.0.1
+passlib[bcrypt]==1.7.4
+PyJWT==2.8.0
+email-validator==2.1.1
+
+# Utilities
+python-decouple==3.8
+python-multipart==0.0.7
+aiofiles==23.1.0
+DateTime
+requests==2.31.0
+httpx>=0.25.0
+pytz==2023.3
+python-dateutil==2.8.2
+dnspython==2.4.2
+geopy>=2.4.0
+ujson==5.8.0
+
+# Pagination & Mail
+fastapi-pagination>=0.12.25
+fastapi-mail
+
+# Dev / Lint
+pylint==2.17.1
+isort==5.12.0
+mccabe==0.7.0
+typed-ast==1.5.4

@@ -1,0 +1,33 @@
+# Start from Python 3.12 slim, as in the legacy DMMP API
+FROM python:3.12-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1
+ENV PYTHONUNBUFFERED=1
+ENV DEBIAN_FRONTEND=noninteractive
+
+WORKDIR /app
+
+# Minimal OS deps:
+# - build-essential + python3-dev: only if a wheel is missing and pip must compile (e.g. old pins).
+# - curl: optional (healthchecks / debugging); remove if unused.
+# - libpq-dev: NOT needed for psycopg2-binary (ships wheels).
+# - python3-tk: removed — it pulls a huge GUI stack and is not used by FastAPI.
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+    build-essential \
+    python3-dev \
+    curl \
+ && rm -rf /var/lib/apt/lists/*
+
+RUN pip install --upgrade pip setuptools wheel
+
+# Install Python dependencies
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+
+# Copy application code
+COPY . .
+
+EXPOSE 8040
+
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8040"]

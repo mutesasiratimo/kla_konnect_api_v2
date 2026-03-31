@@ -1,0 +1,312 @@
+"""
+Incident reporting: categories (with optional parent), incidents, and attachments.
+
+Workflow status (stored as string in DB for legacy compatibility):
+  archived="0", open="1", resolved="2", rejected="3"
+"""
+import datetime as dt
+import math
+import uuid
+from enum import Enum
+from typing import List, Optional
+
+import sqlalchemy as sa
+from pydantic import BaseModel, Field
+
+from app.db.database import metadata
+
+
+class IncidentAttachmentKind(str, Enum):
+    """Media kind for rows in incident_attachments (stored as attachment_type in DB)."""
+
+    image = "image"
+    video = "video"
+    audio = "audio"
+
+
+class IncidentWorkflowStatus(str, Enum):
+    """Canonical incident workflow; serializes to legacy string codes."""
+
+    archived = "0"
+    open = "1"
+    resolved = "2"
+    rejected = "3"
+
+
+def workflow_status_from_value(v: str | IncidentWorkflowStatus | None) -> Optional[IncidentWorkflowStatus]:
+    if v is None:
+        return None
+    if isinstance(v, IncidentWorkflowStatus):
+        return v
+    s = str(v).strip()
+    for m in IncidentWorkflowStatus:
+        if m.value == s:
+            return m
+    return None
+
+
+incident_categories_table = sa.Table(
+    "incident_categories",
+    metadata,
+    sa.Column("id", sa.String, primary_key=True, default=lambda: str(uuid.uuid4())),
+    sa.Column("name", sa.String, nullable=False),
+    sa.Column("image", sa.String, nullable=True),
+    sa.Column("description", sa.String, nullable=True),
+    sa.Column("autoapprove", sa.Boolean, nullable=False, server_default=sa.text("false")),
+    sa.Column("doesexpire", sa.Boolean, nullable=False, server_default=sa.text("false")),
+    sa.Column("hourstoexpire", sa.Integer, nullable=True),
+    sa.Column(
+        "parent_category_id",
+        sa.String,
+        sa.ForeignKey("incident_categories.id", ondelete="SET NULL"),
+        nullable=True,
+    ),
+    sa.Column("datecreated", sa.DateTime, nullable=False, default=dt.datetime.utcnow),
+    sa.Column("createdby", sa.String, nullable=True),
+    sa.Column("dateupdated", sa.DateTime, nullable=True),
+    sa.Column("updatedby", sa.String, nullable=True),
+    sa.Column("status", sa.String, nullable=True),
+)
+
+
+incidents_table = sa.Table(
+    "incidents",
+    metadata,
+    sa.Column("id", sa.String, primary_key=True, default=lambda: str(uuid.uuid4())),
+    sa.Column("name", sa.String, nullable=False),
+    sa.Column("description", sa.String, nullable=True),
+    sa.Column("isemergency", sa.Boolean, nullable=False, server_default=sa.text("false")),
+    sa.Column("iscityreport", sa.Boolean, nullable=False, server_default=sa.text("false")),
+    sa.Column(
+        "incident_category_id",
+        sa.String,
+        sa.ForeignKey("incident_categories.id"),
+        nullable=False,
+    ),
+    sa.Column("address", sa.String, nullable=True),
+    sa.Column("addresslat", sa.Float, nullable=True),
+    sa.Column("addresslong", sa.Float, nullable=True),
+    sa.Column("upvotes", sa.Integer, nullable=False, server_default=sa.text("0")),
+    sa.Column("cause", sa.String, nullable=True),
+    sa.Column("fulldisruption", sa.Boolean, nullable=True, server_default=sa.text("false")),
+    sa.Column("decibels", sa.Float, nullable=True),
+    sa.Column("startdate", sa.DateTime, nullable=True),
+    # Valid-until for listings (naive UTC); set from category doesexpire/hourstoexpire or client; NULL = no time limit
+    sa.Column("enddate", sa.DateTime, nullable=True),
+    sa.Column("datecreated", sa.DateTime, nullable=False, default=dt.datetime.utcnow),
+    sa.Column("createdby", sa.String, sa.ForeignKey("users.id"), nullable=True),
+    sa.Column("dateupdated", sa.DateTime, nullable=True),
+    sa.Column("updatedby", sa.String, nullable=True),
+    sa.Column("status", sa.String, nullable=True),
+    sa.Column("datedeleted", sa.DateTime, nullable=True),
+    sa.Column("client_request_id", sa.String, nullable=True),
+)
+
+
+incident_attachments_table = sa.Table(
+    "incident_attachments",
+    metadata,
+    sa.Column("id", sa.String, primary_key=True, default=lambda: str(uuid.uuid4())),
+    sa.Column("incident_id", sa.String, sa.ForeignKey("incidents.id", ondelete="CASCADE"), nullable=False),
+    sa.Column("url", sa.Text, nullable=False),
+    sa.Column("mime_type", sa.String, nullable=True),
+    sa.Column(
+        "attachment_type",
+        sa.String,
+        nullable=False,
+        server_default=sa.text("'image'"),
+    ),
+    sa.Column("sort_order", sa.Integer, nullable=False, server_default=sa.text("0")),
+    sa.Column("datecreated", sa.DateTime, nullable=False, default=dt.datetime.utcnow),
+    sa.Column("createdby", sa.String, nullable=True),
+)
+
+
+# ----- Pydantic -----
+
+
+class IncidentCategoryBase(BaseModel):
+    name: str
+    image: Optional[str] = None
+    description: Optional[str] = None
+    autoapprove: bool = False
+    doesexpire: bool = False
+    hourstoexpire: Optional[int] = None
+    parent_category_id: Optional[str] = None
+    status: Optional[str] = "1"
+
+
+class IncidentCategoryCreate(IncidentCategoryBase):
+    createdby: Optional[str] = None
+
+
+class IncidentCategoryRead(IncidentCategoryBase):
+    id: str
+    datecreated: dt.datetime
+    createdby: Optional[str] = None
+    dateupdated: Optional[dt.datetime] = None
+    updatedby: Optional[str] = None
+
+    class Config:
+        from_attributes = True
+
+
+class IncidentCategoryUpdate(BaseModel):
+    name: Optional[str] = None
+    image: Optional[str] = None
+    description: Optional[str] = None
+    autoapprove: Optional[bool] = None
+    doesexpire: Optional[bool] = None
+    hourstoexpire: Optional[int] = None
+    parent_category_id: Optional[str] = None
+    status: Optional[str] = None
+    updatedby: Optional[str] = None
+
+
+class IncidentAttachmentCreate(BaseModel):
+    url: str
+    attachment_type: IncidentAttachmentKind = IncidentAttachmentKind.image
+    mime_type: Optional[str] = None
+    sort_order: int = 0
+
+
+class IncidentAttachmentRead(BaseModel):
+    id: str
+    incident_id: str
+    url: str
+    attachment_type: IncidentAttachmentKind
+    mime_type: Optional[str] = None
+    sort_order: int = 0
+    datecreated: dt.datetime
+    createdby: Optional[str] = None
+
+    class Config:
+        from_attributes = True
+
+
+class IncidentBase(BaseModel):
+    name: str
+    description: Optional[str] = None
+    isemergency: bool = False
+    iscityreport: bool = False
+    incident_category_id: str
+    address: Optional[str] = None
+    addresslat: Optional[float] = None
+    addresslong: Optional[float] = None
+    cause: Optional[str] = None
+    fulldisruption: Optional[bool] = None
+    decibels: Optional[float] = None
+    startdate: Optional[dt.datetime] = Field(
+        default=None,
+        description="If omitted or null on register, stored as current UTC time.",
+    )
+    enddate: Optional[dt.datetime] = None  # valid-until for listings; NULL = no time limit
+    status: IncidentWorkflowStatus = IncidentWorkflowStatus.open
+
+
+class IncidentCreate(IncidentBase):
+    """Payload for registering an incident; createdby is set from JWT in API (not body)."""
+
+    createdby: Optional[str] = Field(
+        default=None,
+        description="Deprecated: ignored when JWT is used; reporter is taken from token.",
+    )
+
+
+class IncidentRead(IncidentBase):
+    id: str
+    upvotes: int = 0
+    datecreated: dt.datetime
+    createdby: Optional[str] = None
+    dateupdated: Optional[dt.datetime] = None
+    updatedby: Optional[str] = None
+
+    class Config:
+        from_attributes = True
+
+
+class IncidentDetailRead(IncidentRead):
+    attachments: List[IncidentAttachmentRead] = Field(default_factory=list)
+
+
+class IncidentUpdate(BaseModel):
+    name: Optional[str] = None
+    description: Optional[str] = None
+    isemergency: Optional[bool] = None
+    iscityreport: Optional[bool] = None
+    incident_category_id: Optional[str] = None
+    address: Optional[str] = None
+    addresslat: Optional[float] = None
+    addresslong: Optional[float] = None
+    cause: Optional[str] = None
+    fulldisruption: Optional[bool] = None
+    decibels: Optional[float] = None
+    startdate: Optional[dt.datetime] = None
+    enddate: Optional[dt.datetime] = None
+    updatedby: Optional[str] = None
+
+
+class IncidentWithCategoryRead(BaseModel):
+    """Incident row joined with its category (list/dashboard views)."""
+
+    incident_id: str
+    incident_name: str
+    incident_description: Optional[str] = None
+    incident_category_id: str
+    isemergency: bool
+    iscityreport: bool
+    address: Optional[str] = None
+    addresslat: Optional[float] = None
+    addresslong: Optional[float] = None
+    upvotes: int = 0
+    category_name: Optional[str] = None
+    category_image: Optional[str] = None
+    category_description: Optional[str] = None
+    category_autoapprove: bool = False
+    category_doesexpire: bool = False
+    category_hourstoexpire: Optional[int] = None
+    createdby: Optional[str] = None
+    datecreated: dt.datetime
+    dateupdated: Optional[dt.datetime] = None
+    updatedby: Optional[str] = None
+    status: Optional[str] = None
+    startdate: Optional[dt.datetime] = None
+    enddate: Optional[dt.datetime] = None
+    cause: Optional[str] = None
+    fulldisruption: Optional[bool] = None
+    decibels: Optional[float] = None
+
+    class Config:
+        from_attributes = True
+
+
+class IncidentStatusPayload(BaseModel):
+    """Body for archive / resolve / etc. (legacy-style)."""
+
+    id: str
+    updatedby: Optional[str] = None
+
+
+class IncidentSetStatusPayload(BaseModel):
+    id: str
+    status: IncidentWorkflowStatus
+    updatedby: Optional[str] = None
+
+
+class IncidentCategoryTreeNode(IncidentCategoryRead):
+    children: List["IncidentCategoryTreeNode"] = Field(default_factory=list)
+
+
+IncidentCategoryTreeNode.model_rebuild()
+
+
+def haversine_distance_meters(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
+    """Great-circle distance in meters (same as legacy register_incident)."""
+    r_earth = 6371000.0
+    phi1 = math.radians(lat1)
+    phi2 = math.radians(lat2)
+    dphi = math.radians(lat2 - lat1)
+    dlambda = math.radians(lon2 - lon1)
+    a = math.sin(dphi / 2) ** 2 + math.cos(phi1) * math.cos(phi2) * math.sin(dlambda / 2) ** 2
+    c = 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
+    return r_earth * c

@@ -1,0 +1,486 @@
+import datetime as dt
+import hashlib
+import random
+import string
+import uuid
+from typing import List
+
+import sqlalchemy as sa
+from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi.security import OAuth2PasswordRequestForm
+
+from app.auth.security import (
+    create_access_token,
+    create_refresh_token,
+    get_password_hash,
+    verify_password,
+    decode_token,
+)
+from app.core.datetime_utils import to_utc_aware, to_utc_naive, utc_now
+from app.db.database import database, metadata, engine
+from app.models.user import (
+    roles_table,
+    ForgotPasswordRequest,
+    LoginRoleInfo,
+    LoginResponse,
+    RegistrationVerifyRequest,
+    ResetPasswordRequest,
+    Token,
+    TokenRefreshRequest,
+    UserCreate,
+    UserLogin,
+    UserRead,
+    UserUpdate,
+    users_table,
+)
+from app.models.wallet import wallets_table
+from app.models.pagination import PaginatedResponse, build_paginated_response
+from app.services.email import (
+    send_password_reset_email,
+    send_verification_email,
+    send_welcome_email,
+)
+from app.services.sms import send_sms
+from app.api.v2.endpoints.roles import ROLE_DEFINITIONS
+
+
+metadata.create_all(bind=engine)
+
+router = APIRouter(prefix="/users", tags=["users"])
+
+
+def _generate_tfa_code(length: int = 6) -> str:
+    return "".join(random.choices(string.digits, k=length))
+
+
+def _hash_code(code: str) -> str:
+    return hashlib.sha256(code.encode("utf-8")).hexdigest()
+
+
+def _user_row_to_read(row: dict) -> UserRead:
+    allowed = set(UserRead.model_fields)
+    return UserRead(**{k: row[k] for k in row.keys() if k in allowed})
+
+
+async def _ensure_wallet_for_user(user_id: str, createdby: str) -> None:
+    """Create a wallet for the user if one doesn't exist (soft-delete safe)."""
+    existing = await database.fetch_one(
+        wallets_table.select().where(
+            sa.and_(wallets_table.c.user_id == user_id, wallets_table.c.datedeleted.is_(None))
+        )
+    )
+    if existing:
+        return
+
+    wallet_id = str(uuid.uuid4())
+    now = dt.datetime.utcnow()
+    await database.execute(
+        wallets_table.insert().values(
+            id=wallet_id,
+            user_id=user_id,
+            balance=0.0,
+            currency="UGX",
+            status="1",
+            datecreated=now,
+            createdby=createdby,
+            dateupdated=now,
+            updatedby=createdby,
+        )
+    )
+
+
+@router.post("/register", response_model=UserRead, status_code=status.HTTP_201_CREATED)
+async def register_user(payload: UserCreate) -> UserRead:
+    query = users_table.select().where(users_table.c.email == payload.email)
+    existing = await database.fetch_one(query)
+    if existing:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="User with this email already exists.",
+        )
+
+    now = utc_now()
+    user_id = str(uuid.uuid4())
+    tfa_code = _generate_tfa_code()
+    tfa_hash = _hash_code(tfa_code)
+    expires_at = now + dt.timedelta(minutes=10)
+
+    # Ensure role exists in DB if a role_id is provided and known
+    if payload.role_id:
+        role_def = ROLE_DEFINITIONS.get(payload.role_id)
+        if not role_def:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Unknown role_id.",
+            )
+        existing_role = await database.fetch_one(
+            roles_table.select().where(roles_table.c.id == payload.role_id)
+        )
+        if not existing_role:
+            await database.execute(
+                roles_table.insert().values(
+                    id=role_def["id"],
+                    name=role_def["name"],
+                    description=role_def.get("description"),
+                    is_system=True,
+                    datecreated=to_utc_naive(now),
+                    createdby="system",
+                )
+            )
+
+    # Pass naive UTC datetimes to avoid asyncpg naive/aware mix (PostgreSQL TIMESTAMP without TZ)
+    insert = users_table.insert().values(
+        id=user_id,
+        email=payload.email,
+        phone=payload.phone,
+        full_name=payload.full_name,
+        firstname=payload.firstname,
+        lastothernames=payload.lastothernames,
+        id_type=payload.id_type,
+        id_number=payload.id_number,
+        role_id=payload.role_id,
+        hashed_password=get_password_hash(payload.password),
+        is_active=False,
+        is_verified=False,
+        photo=payload.photo,
+        id_attachment=payload.id_attachment,
+        permit_attachment=payload.permit_attachment,
+        has_permit=payload.has_permit,
+        permit_expiry_date=to_utc_naive(to_utc_aware(payload.permit_expiry_date)),
+        permit_no=payload.permit_no,
+        district=payload.district,
+        county=payload.county,
+        subcounty=payload.subcounty,
+        parish=payload.parish,
+        village=payload.village,
+        tfa_code_hash=tfa_hash,
+        tfa_expires_at=to_utc_naive(expires_at),
+        datecreated=to_utc_naive(now),
+        createdby=payload.email,
+        dateupdated=to_utc_naive(now),
+        updatedby=payload.email,
+    )
+    await database.execute(insert)
+
+    await _ensure_wallet_for_user(user_id=user_id, createdby=payload.email)
+
+    # Send TFA via email and SMS
+    await send_verification_email(payload.email, tfa_code)
+    if payload.phone:
+        await send_sms(payload.phone, f"Your DMMP verification code is {tfa_code}")
+
+    created = await database.fetch_one(
+        users_table.select().where(users_table.c.id == user_id)
+    )
+    return _user_row_to_read(dict(created))
+
+
+@router.post("/verify-registration", response_model=LoginResponse)
+async def verify_registration(payload: RegistrationVerifyRequest) -> LoginResponse:
+    query = users_table.select().where(users_table.c.email == payload.email)
+    user = await database.fetch_one(query)
+    if not user:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid code.")
+
+    if not user["tfa_code_hash"] or not user["tfa_expires_at"]:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="No active verification code.")
+
+    if to_utc_aware(user["tfa_expires_at"]) < utc_now():
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Verification code has expired.")
+
+    if _hash_code(payload.code) != user["tfa_code_hash"]:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid verification code.")
+
+    update = (
+        users_table.update()
+        .where(users_table.c.id == user["id"])
+        .values(
+            is_active=True,
+            is_verified=True,
+            tfa_code_hash=None,
+            tfa_expires_at=None,
+            dateupdated=to_utc_naive(utc_now()),
+            updatedby=payload.email,
+        )
+    )
+    await database.execute(update)
+
+    await send_welcome_email(user["email"], full_name=dict(user).get("full_name"))
+
+    access = create_access_token(user["id"])
+    refresh = create_refresh_token(user["id"])
+    user_read = _user_row_to_read(dict(user))
+
+    role_info = None
+    permissions: List[str] = []
+    role_id = dict(user).get("role_id")
+    if role_id and ROLE_DEFINITIONS.get(role_id):
+        role_def = ROLE_DEFINITIONS[role_id]
+        role_info = LoginRoleInfo(
+            id=role_def["id"],
+            name=role_def["name"],
+            description=role_def.get("description"),
+        )
+        permissions = list(role_def.get("permissions") or [])
+
+    return LoginResponse(
+        access_token=access,
+        refresh_token=refresh,
+        user=user_read,
+        role=role_info,
+        permissions=permissions,
+    )
+
+
+@router.post("/login", response_model=LoginResponse)
+async def login(payload: UserLogin) -> LoginResponse:
+    query = users_table.select().where(
+        sa.and_(
+            users_table.c.email == payload.username,
+            users_table.c.datedeleted.is_(None),
+        )
+    )
+    user = await database.fetch_one(query)
+    if not user or not verify_password(payload.password, user["hashed_password"]):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Incorrect email or password.",
+        )
+
+    if not user["is_verified"]:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="User is not verified.",
+        )
+
+    access = create_access_token(user["id"])
+    refresh = create_refresh_token(user["id"])
+    user_read = _user_row_to_read(dict(user))
+
+    role_info = None
+    permissions: List[str] = []
+    role_id = dict(user).get("role_id")
+    if role_id and ROLE_DEFINITIONS.get(role_id):
+        role_def = ROLE_DEFINITIONS[role_id]
+        role_info = LoginRoleInfo(
+            id=role_def["id"],
+            name=role_def["name"],
+            description=role_def.get("description"),
+        )
+        permissions = list(role_def.get("permissions") or [])
+
+    return LoginResponse(
+        access_token=access,
+        refresh_token=refresh,
+        user=user_read,
+        role=role_info,
+        permissions=permissions,
+    )
+
+
+@router.post("/login/form", response_model=LoginResponse)
+async def login_form(form_data: OAuth2PasswordRequestForm = Depends()) -> LoginResponse:
+    return await login(UserLogin(username=form_data.username, password=form_data.password))
+
+
+@router.post("/refresh", response_model=Token)
+async def refresh_token(payload: TokenRefreshRequest) -> Token:
+    data = decode_token(payload.refresh_token)
+    if not data or data.get("type") != "refresh":
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid refresh token.",
+        )
+
+    user_id = data.get("sub")
+    query = users_table.select().where(users_table.c.id == user_id)
+    user = await database.fetch_one(query)
+    if not user:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="User not found.")
+
+    access = create_access_token(user_id)
+    # Optionally rotate refresh token
+    refresh = create_refresh_token(user_id)
+    return Token(access_token=access, refresh_token=refresh)
+
+
+@router.post("/forgot-password")
+async def forgot_password(payload: ForgotPasswordRequest) -> dict:
+    query = users_table.select().where(users_table.c.email == payload.email)
+    user = await database.fetch_one(query)
+    if not user:
+        # Do not reveal that the email does not exist
+        return {"detail": "If an account exists for this email, a code has been sent."}
+
+    now = utc_now()
+    code = _generate_tfa_code()
+    code_hash = _hash_code(code)
+    expires_at = now + dt.timedelta(minutes=10)
+
+    update = (
+        users_table.update()
+        .where(users_table.c.id == user["id"])
+        .values(
+            reset_code_hash=code_hash,
+            reset_expires_at=to_utc_naive(expires_at),
+            dateupdated=to_utc_naive(now),
+            updatedby=user["email"],
+        )
+    )
+    await database.execute(update)
+
+    await send_password_reset_email(user["email"], code)
+    if user["phone"]:
+        await send_sms(user["phone"], f"Your DMMP password reset code is {code}")
+
+    return {"detail": "If an account exists for this email, a code has been sent."}
+
+
+@router.post("/reset-password")
+async def reset_password(payload: ResetPasswordRequest) -> dict:
+    query = users_table.select().where(users_table.c.email == payload.email)
+    user = await database.fetch_one(query)
+    if not user:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid code.")
+
+    if not user["reset_code_hash"] or not user["reset_expires_at"]:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="No active reset code.")
+
+    if user["reset_expires_at"] < utc_now():
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Reset code has expired.")
+
+    if _hash_code(payload.code) != user["reset_code_hash"]:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid reset code.")
+
+    update = (
+        users_table.update()
+        .where(users_table.c.id == user["id"])
+        .values(
+            hashed_password=get_password_hash(payload.new_password),
+            reset_code_hash=None,
+            reset_expires_at=None,
+            dateupdated=to_utc_naive(utc_now()),
+            updatedby=payload.email,
+        )
+    )
+    await database.execute(update)
+
+    return {"detail": "Password has been reset."}
+
+
+@router.get("", response_model=List[UserRead])
+async def list_users() -> List[UserRead]:
+    """Return all non-deleted users."""
+    rows = await database.fetch_all(
+        users_table.select().where(users_table.c.datedeleted.is_(None))
+    )
+    return [_user_row_to_read(dict(row)) for row in rows]
+
+
+@router.get("/paginated", response_model=PaginatedResponse[UserRead])
+async def list_users_paginated(
+    page: int = Query(1, ge=1),
+    size: int = Query(20, ge=1, le=200),
+) -> PaginatedResponse[UserRead]:
+    base = users_table.select().where(users_table.c.datedeleted.is_(None))
+    total_row = await database.fetch_one(
+        sa.select(sa.func.count()).select_from(users_table).where(users_table.c.datedeleted.is_(None))
+    )
+    total = int(total_row[0]) if total_row and total_row[0] is not None else 0
+    offset = (page - 1) * size
+    rows = await database.fetch_all(base.order_by(users_table.c.datecreated.desc()).limit(size).offset(offset))
+    items = [_user_row_to_read(dict(row)) for row in rows]
+    return build_paginated_response(items=items, total=total, page=page, size=size)
+
+
+@router.get("/search", response_model=List[UserRead])
+async def search_users_live(
+    id_no: str | None = None,
+    id_type: str | None = None,
+    limit: int = 20,
+) -> List[UserRead]:
+    """
+    Live search: partial match on ID number, optional filter by ID type.
+    Example: GET /api/v2/users/search?id_type=NIN&id_no=CM93
+    Returns a list of matching users (empty if none). Use for type-ahead / autocomplete.
+    """
+    conditions = [users_table.c.datedeleted.is_(None)]
+    if id_no and str(id_no).strip():
+        term = id_no.strip()
+        conditions.append(users_table.c.id_number.ilike(f"%{term}%"))
+    if id_type is not None and str(id_type).strip():
+        conditions.append(users_table.c.id_type == id_type.strip())
+    limit = min(max(1, limit), 50)
+    query = (
+        users_table.select()
+        .where(sa.and_(*conditions))
+        .limit(limit)
+    )
+    rows = await database.fetch_all(query)
+    return [_user_row_to_read(dict(row)) for row in rows]
+
+
+@router.patch("/{user_id}", response_model=UserRead)
+async def update_user(user_id: str, payload: UserUpdate) -> UserRead:
+    """Update user profile: photo, ID/permit attachments, has_permit, permit_expiry_date, permit_no."""
+    row = await database.fetch_one(
+        users_table.select().where(
+            sa.and_(
+                users_table.c.id == user_id,
+                users_table.c.datedeleted.is_(None),
+            )
+        )
+    )
+    if not row:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found.")
+    update_data = payload.model_dump(exclude_unset=True)
+    if not update_data:
+        return _user_row_to_read(dict(row))
+    if "permit_expiry_date" in update_data and update_data["permit_expiry_date"] is not None:
+        update_data["permit_expiry_date"] = to_utc_naive(
+            to_utc_aware(update_data["permit_expiry_date"])
+        )
+    now = utc_now()
+    update_data["dateupdated"] = to_utc_naive(now)
+    update_data["updatedby"] = row["email"]
+    await database.execute(
+        users_table.update().where(users_table.c.id == user_id).values(**update_data)
+    )
+    updated = await database.fetch_one(users_table.select().where(users_table.c.id == user_id))
+    return _user_row_to_read(dict(updated))
+
+
+@router.delete("/{user_id}", response_model=dict)
+async def soft_delete_user(user_id: str) -> dict:
+    """Soft delete a user by setting datedeleted."""
+    now = utc_now()
+    # Ensure user exists
+    user = await database.fetch_one(users_table.select().where(users_table.c.id == user_id))
+    if not user:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found.")
+
+    update = (
+        users_table.update()
+        .where(users_table.c.id == user_id)
+        .values(
+            datedeleted=to_utc_naive(now),
+            dateupdated=to_utc_naive(now),
+            updatedby=user["email"],
+        )
+    )
+    await database.execute(update)
+    return {"status": True, "message": "User soft-deleted."}
+
+
+@router.delete("/{user_id}/hard", response_model=dict)
+async def hard_delete_user(user_id: str) -> dict:
+    """Hard delete a user by physically removing the record."""
+    # Ensure user exists
+    user = await database.fetch_one(users_table.select().where(users_table.c.id == user_id))
+    if not user:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found.")
+
+    delete = users_table.delete().where(users_table.c.id == user_id)
+    await database.execute(delete)
+    return {"status": True, "message": "User hard-deleted."}
+

@@ -1,0 +1,1004 @@
+"""
+Incidents + incident categories (KLA Connect API parity).
+
+Enhancements: JWT on writes (and optional on reads), soft-delete, idempotency, rate limits,
+attachments table, workflow status enum, notifications on status change, decibels column.
+"""
+import datetime as dt
+import logging
+import uuid
+from typing import Dict, List, Optional
+
+import sqlalchemy as sa
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
+from sqlalchemy import desc, func, select
+
+from app.auth.deps import get_current_user_id, get_current_user_id_optional
+from app.core.config import get_settings
+from app.core.datetime_utils import to_utc_aware, to_utc_naive, utc_now
+from app.core.rate_limit import incident_register_limiter
+from app.db.database import database, engine, metadata
+from app.models.incident import (
+    IncidentAttachmentCreate,
+    IncidentAttachmentKind,
+    IncidentAttachmentRead,
+    IncidentCategoryCreate,
+    IncidentCategoryRead,
+    IncidentCategoryTreeNode,
+    IncidentCategoryUpdate,
+    IncidentCreate,
+    IncidentDetailRead,
+    IncidentRead,
+    IncidentSetStatusPayload,
+    IncidentStatusPayload,
+    IncidentUpdate,
+    IncidentWithCategoryRead,
+    IncidentWorkflowStatus,
+    haversine_distance_meters,
+    incident_attachments_table,
+    incident_categories_table,
+    incidents_table,
+    workflow_status_from_value,
+)
+from app.models.pagination import PaginatedResponse, build_paginated_response
+from app.models.user import users_table
+from app.services.notifications import notify_incident_status_change
+
+
+metadata.create_all(bind=engine)
+
+logger = logging.getLogger(__name__)
+
+router = APIRouter(prefix="/incidents", tags=["incidents"])
+
+
+def _not_deleted():
+    return incidents_table.c.datedeleted.is_(None)
+
+
+def _not_expired(now_naive: dt.datetime):
+    """Incidents with no enddate or enddate strictly in the future are visible in listings."""
+    return sa.or_(
+        incidents_table.c.enddate.is_(None),
+        incidents_table.c.enddate > now_naive,
+    )
+
+
+def _visible_incidents(now_naive: dt.datetime):
+    return sa.and_(_not_deleted(), _not_expired(now_naive))
+
+
+def _row_is_valid_for_listing(row: dict) -> bool:
+    """Python-side check (e.g. idempotency) aligned with _not_expired."""
+    end = row.get("enddate")
+    if end is None:
+        return True
+    end_a = to_utc_aware(end)
+    return end_a > utc_now()
+
+
+def _require_incident_read_auth(viewer_id: Optional[str]) -> None:
+    if get_settings().INCIDENTS_REQUIRE_AUTH_FOR_READ and not viewer_id:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication required for this endpoint.",
+        )
+
+
+def _category_row_to_read(row: dict) -> IncidentCategoryRead:
+    allowed = set(IncidentCategoryRead.model_fields)
+    return IncidentCategoryRead(**{k: row[k] for k in row.keys() if k in allowed})
+
+
+def _incident_row_to_read(row: dict) -> IncidentRead:
+    d = dict(row)
+    st = d.get("status")
+    ws = workflow_status_from_value(st)
+    d["status"] = ws if ws is not None else IncidentWorkflowStatus.open
+    allowed = set(IncidentRead.model_fields)
+    return IncidentRead(**{k: d[k] for k in d.keys() if k in allowed})
+
+
+def _with_category_row_to_read(row: dict) -> IncidentWithCategoryRead:
+    allowed = set(IncidentWithCategoryRead.model_fields)
+    return IncidentWithCategoryRead(**{k: row[k] for k in row.keys() if k in allowed})
+
+
+def _attachment_row_to_read(row: dict) -> IncidentAttachmentRead:
+    d = dict(row)
+    raw = (d.get("attachment_type") or "image").lower()
+    if raw in ("image", "video", "audio"):
+        d["attachment_type"] = IncidentAttachmentKind(raw)
+    else:
+        d["attachment_type"] = IncidentAttachmentKind.image
+    allowed = set(IncidentAttachmentRead.model_fields)
+    return IncidentAttachmentRead(**{k: d[k] for k in d.keys() if k in allowed})
+
+
+async def _get_category_or_404(category_id: str) -> dict:
+    row = await database.fetch_one(incident_categories_table.select().where(incident_categories_table.c.id == category_id))
+    if not row:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Incident category not found.")
+    return dict(row)
+
+
+async def _assert_user_exists(user_id: str) -> None:
+    u = await database.fetch_one(
+        users_table.select().where(sa.and_(users_table.c.id == user_id, users_table.c.datedeleted.is_(None)))
+    )
+    if not u:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Unknown user id.")
+
+
+async def _assert_parent_chain_no_cycle(*, category_id: str, parent_id: Optional[str]) -> None:
+    if not parent_id:
+        return
+    if parent_id == category_id:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Category cannot be its own parent.")
+    await _get_category_or_404(parent_id)
+    current: Optional[str] = parent_id
+    for _ in range(64):
+        if current == category_id:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Invalid parent_category_id (would create a cycle).",
+            )
+        row = await database.fetch_one(
+            incident_categories_table.select().where(incident_categories_table.c.id == current)
+        )
+        if not row:
+            return
+        current = row["parent_category_id"]
+        if current is None:
+            return
+    raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Parent chain too deep.")
+
+
+# ----- Categories -----
+
+
+@router.post("/categories", response_model=IncidentCategoryRead, status_code=status.HTTP_201_CREATED)
+async def create_incident_category(
+    payload: IncidentCategoryCreate,
+    _user_id: str = Depends(get_current_user_id),
+) -> IncidentCategoryRead:
+    if payload.parent_category_id:
+        await _get_category_or_404(payload.parent_category_id)
+    new_id = str(uuid.uuid4())
+    await _assert_parent_chain_no_cycle(category_id=new_id, parent_id=payload.parent_category_id)
+
+    now = utc_now()
+    await database.execute(
+        incident_categories_table.insert().values(
+            id=new_id,
+            name=payload.name,
+            image=payload.image,
+            description=payload.description,
+            autoapprove=payload.autoapprove,
+            doesexpire=payload.doesexpire,
+            hourstoexpire=payload.hourstoexpire,
+            parent_category_id=payload.parent_category_id,
+            datecreated=to_utc_naive(now),
+            createdby=payload.createdby or _user_id,
+            dateupdated=to_utc_naive(now),
+            updatedby=_user_id,
+            status=payload.status or "1",
+        )
+    )
+    row = await database.fetch_one(incident_categories_table.select().where(incident_categories_table.c.id == new_id))
+    if not row:
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Category not created.")
+    return _category_row_to_read(dict(row))
+
+
+@router.get("/categories", response_model=List[IncidentCategoryRead])
+async def list_incident_categories(
+    viewer: Optional[str] = Depends(get_current_user_id_optional),
+) -> List[IncidentCategoryRead]:
+    _require_incident_read_auth(viewer)
+    rows = await database.fetch_all(incident_categories_table.select())
+    return [_category_row_to_read(dict(r)) for r in rows]
+
+
+@router.get("/categories/paginated", response_model=PaginatedResponse[IncidentCategoryRead])
+async def list_incident_categories_paginated(
+    page: int = Query(1, ge=1),
+    size: int = Query(20, ge=1, le=200),
+    viewer: Optional[str] = Depends(get_current_user_id_optional),
+) -> PaginatedResponse[IncidentCategoryRead]:
+    _require_incident_read_auth(viewer)
+    total_row = await database.fetch_one(select(func.count()).select_from(incident_categories_table))
+    total = int(total_row[0]) if total_row and total_row[0] is not None else 0
+    offset = (page - 1) * size
+    rows = await database.fetch_all(
+        incident_categories_table.select()
+        .order_by(desc(incident_categories_table.c.datecreated))
+        .limit(size)
+        .offset(offset)
+    )
+    items = [_category_row_to_read(dict(r)) for r in rows]
+    return build_paginated_response(items=items, total=total, page=page, size=size)
+
+
+@router.get("/categories/roots", response_model=List[IncidentCategoryRead])
+async def list_root_incident_categories(
+    viewer: Optional[str] = Depends(get_current_user_id_optional),
+) -> List[IncidentCategoryRead]:
+    _require_incident_read_auth(viewer)
+    rows = await database.fetch_all(
+        incident_categories_table.select().where(incident_categories_table.c.parent_category_id.is_(None))
+    )
+    return [_category_row_to_read(dict(r)) for r in rows]
+
+
+@router.get("/categories/{category_id}/children", response_model=List[IncidentCategoryRead])
+async def list_child_incident_categories(
+    category_id: str,
+    viewer: Optional[str] = Depends(get_current_user_id_optional),
+) -> List[IncidentCategoryRead]:
+    _require_incident_read_auth(viewer)
+    await _get_category_or_404(category_id)
+    rows = await database.fetch_all(
+        incident_categories_table.select().where(incident_categories_table.c.parent_category_id == category_id)
+    )
+    return [_category_row_to_read(dict(r)) for r in rows]
+
+
+@router.get("/categories/tree", response_model=List[IncidentCategoryTreeNode])
+async def get_incident_categories_tree(
+    viewer: Optional[str] = Depends(get_current_user_id_optional),
+) -> List[IncidentCategoryTreeNode]:
+    _require_incident_read_auth(viewer)
+    rows = await database.fetch_all(incident_categories_table.select())
+    by_id: Dict[str, IncidentCategoryTreeNode] = {}
+    for r in rows:
+        d = dict(r)
+        base = _category_row_to_read(d).model_dump()
+        node = IncidentCategoryTreeNode(**base, children=[])
+        by_id[node.id] = node
+    roots: List[IncidentCategoryTreeNode] = []
+    for node in by_id.values():
+        pid = node.parent_category_id
+        if pid and pid in by_id:
+            by_id[pid].children.append(node)
+        else:
+            roots.append(node)
+    return roots
+
+
+@router.get("/categories/{category_id}", response_model=IncidentCategoryRead)
+async def get_incident_category(
+    category_id: str,
+    viewer: Optional[str] = Depends(get_current_user_id_optional),
+) -> IncidentCategoryRead:
+    _require_incident_read_auth(viewer)
+    row = await _get_category_or_404(category_id)
+    return _category_row_to_read(row)
+
+
+@router.patch("/categories/{category_id}", response_model=IncidentCategoryRead)
+async def update_incident_category(
+    category_id: str,
+    payload: IncidentCategoryUpdate,
+    user_id: str = Depends(get_current_user_id),
+) -> IncidentCategoryRead:
+    row = await _get_category_or_404(category_id)
+    updates = payload.model_dump(exclude_unset=True)
+    if "parent_category_id" in updates:
+        pid = updates.get("parent_category_id")
+        if pid:
+            await _get_category_or_404(pid)
+        await _assert_parent_chain_no_cycle(category_id=category_id, parent_id=pid)
+
+    if not updates:
+        return _category_row_to_read(row)
+
+    now = utc_now()
+    updates["dateupdated"] = to_utc_naive(now)
+    updates["updatedby"] = updates.get("updatedby") or user_id
+    allowed_cols = set(incident_categories_table.c.keys())
+    filtered = {k: v for k, v in updates.items() if k in allowed_cols}
+    await database.execute(
+        incident_categories_table.update()
+        .where(incident_categories_table.c.id == category_id)
+        .values(**filtered)
+    )
+    updated = await database.fetch_one(incident_categories_table.select().where(incident_categories_table.c.id == category_id))
+    return _category_row_to_read(dict(updated))
+
+
+@router.delete("/categories/{category_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_incident_category(
+    category_id: str,
+    _user_id: str = Depends(get_current_user_id),
+) -> None:
+    await _get_category_or_404(category_id)
+    await database.execute(incident_categories_table.delete().where(incident_categories_table.c.id == category_id))
+
+
+@router.post("/categories/{category_id}/archive", response_model=IncidentCategoryRead)
+async def archive_incident_category(
+    category_id: str,
+    _user_id: str = Depends(get_current_user_id),
+) -> IncidentCategoryRead:
+    await _get_category_or_404(category_id)
+    now = utc_now()
+    await database.execute(
+        incident_categories_table.update()
+        .where(incident_categories_table.c.id == category_id)
+        .values(status="0", dateupdated=to_utc_naive(now))
+    )
+    row = await database.fetch_one(incident_categories_table.select().where(incident_categories_table.c.id == category_id))
+    return _category_row_to_read(dict(row))
+
+
+@router.post("/categories/{category_id}/restore", response_model=IncidentCategoryRead)
+async def restore_incident_category(
+    category_id: str,
+    _user_id: str = Depends(get_current_user_id),
+) -> IncidentCategoryRead:
+    await _get_category_or_404(category_id)
+    now = utc_now()
+    await database.execute(
+        incident_categories_table.update()
+        .where(incident_categories_table.c.id == category_id)
+        .values(status="1", dateupdated=to_utc_naive(now))
+    )
+    row = await database.fetch_one(incident_categories_table.select().where(incident_categories_table.c.id == category_id))
+    return _category_row_to_read(dict(row))
+
+
+# ----- Incidents (static paths before /{incident_id}) -----
+
+
+@router.get("/with-category", response_model=List[IncidentWithCategoryRead])
+async def list_incidents_with_category(
+    status_filter: Optional[str] = Query(None, alias="status", description="Filter by workflow status code 0–3"),
+    viewer: Optional[str] = Depends(get_current_user_id_optional),
+) -> List[IncidentWithCategoryRead]:
+    _require_incident_read_auth(viewer)
+    now_naive = to_utc_naive(utc_now())
+    j = incidents_table.join(
+        incident_categories_table,
+        incidents_table.c.incident_category_id == incident_categories_table.c.id,
+    )
+    q = (
+        select(
+            incidents_table.c.id.label("incident_id"),
+            incidents_table.c.name.label("incident_name"),
+            incidents_table.c.description.label("incident_description"),
+            incidents_table.c.incident_category_id,
+            incidents_table.c.isemergency,
+            incidents_table.c.iscityreport,
+            incidents_table.c.address,
+            incidents_table.c.addresslat,
+            incidents_table.c.addresslong,
+            incidents_table.c.upvotes,
+            incident_categories_table.c.name.label("category_name"),
+            incident_categories_table.c.image.label("category_image"),
+            incident_categories_table.c.description.label("category_description"),
+            incident_categories_table.c.autoapprove.label("category_autoapprove"),
+            incident_categories_table.c.doesexpire.label("category_doesexpire"),
+            incident_categories_table.c.hourstoexpire.label("category_hourstoexpire"),
+            incidents_table.c.createdby,
+            incidents_table.c.datecreated,
+            incidents_table.c.dateupdated,
+            incidents_table.c.updatedby,
+            incidents_table.c.status,
+            incidents_table.c.startdate,
+            incidents_table.c.enddate,
+            incidents_table.c.cause,
+            incidents_table.c.fulldisruption,
+            incidents_table.c.decibels,
+        )
+        .select_from(j)
+        .where(_visible_incidents(now_naive))
+        .order_by(desc(incidents_table.c.datecreated))
+    )
+    if status_filter is not None:
+        q = q.where(incidents_table.c.status == status_filter)
+    rows = await database.fetch_all(q)
+    return [_with_category_row_to_read(dict(r)) for r in rows]
+
+
+@router.get("", response_model=List[IncidentRead])
+async def list_incidents(
+    status_filter: Optional[str] = Query(None, alias="status"),
+    viewer: Optional[str] = Depends(get_current_user_id_optional),
+) -> List[IncidentRead]:
+    _require_incident_read_auth(viewer)
+    now_naive = to_utc_naive(utc_now())
+    q = incidents_table.select().where(_visible_incidents(now_naive)).order_by(desc(incidents_table.c.datecreated))
+    if status_filter is not None:
+        q = q.where(incidents_table.c.status == status_filter)
+    rows = await database.fetch_all(q)
+    return [_incident_row_to_read(dict(r)) for r in rows]
+
+
+@router.get("/paginated", response_model=PaginatedResponse[IncidentRead])
+async def list_incidents_paginated(
+    status_filter: Optional[str] = Query(None, alias="status"),
+    page: int = Query(1, ge=1),
+    size: int = Query(20, ge=1, le=200),
+    viewer: Optional[str] = Depends(get_current_user_id_optional),
+) -> PaginatedResponse[IncidentRead]:
+    _require_incident_read_auth(viewer)
+    now_naive = to_utc_naive(utc_now())
+    conditions = [_visible_incidents(now_naive)]
+    if status_filter is not None:
+        conditions.append(incidents_table.c.status == status_filter)
+    where_clause = sa.and_(*conditions)
+    total_row = await database.fetch_one(select(func.count()).select_from(incidents_table).where(where_clause))
+    total = int(total_row[0]) if total_row and total_row[0] is not None else 0
+    offset = (page - 1) * size
+    rows = await database.fetch_all(
+        incidents_table.select().where(where_clause).order_by(desc(incidents_table.c.datecreated)).limit(size).offset(offset)
+    )
+    items = [_incident_row_to_read(dict(r)) for r in rows]
+    return build_paginated_response(items=items, total=total, page=page, size=size)
+
+
+@router.get("/city-alerts", response_model=List[IncidentRead])
+async def list_city_alerts(
+    status_filter: Optional[str] = Query(None, alias="status"),
+    viewer: Optional[str] = Depends(get_current_user_id_optional),
+) -> List[IncidentRead]:
+    _require_incident_read_auth(viewer)
+    now_naive = to_utc_naive(utc_now())
+    q = (
+        incidents_table.select()
+        .where(sa.and_(_visible_incidents(now_naive), incidents_table.c.iscityreport.is_(True)))
+        .order_by(desc(incidents_table.c.datecreated))
+    )
+    if status_filter is not None:
+        q = q.where(incidents_table.c.status == status_filter)
+    rows = await database.fetch_all(q)
+    return [_incident_row_to_read(dict(r)) for r in rows]
+
+
+@router.get("/city-alerts/paginated", response_model=PaginatedResponse[IncidentRead])
+async def list_city_alerts_paginated(
+    status_filter: Optional[str] = Query(None, alias="status"),
+    page: int = Query(1, ge=1),
+    size: int = Query(20, ge=1, le=200),
+    viewer: Optional[str] = Depends(get_current_user_id_optional),
+) -> PaginatedResponse[IncidentRead]:
+    _require_incident_read_auth(viewer)
+    now_naive = to_utc_naive(utc_now())
+    conditions = [_visible_incidents(now_naive), incidents_table.c.iscityreport.is_(True)]
+    if status_filter is not None:
+        conditions.append(incidents_table.c.status == status_filter)
+    where_clause = sa.and_(*conditions)
+    total_row = await database.fetch_one(select(func.count()).select_from(incidents_table).where(where_clause))
+    total = int(total_row[0]) if total_row and total_row[0] is not None else 0
+    offset = (page - 1) * size
+    rows = await database.fetch_all(
+        incidents_table.select().where(where_clause).order_by(desc(incidents_table.c.datecreated)).limit(size).offset(offset)
+    )
+    items = [_incident_row_to_read(dict(r)) for r in rows]
+    return build_paginated_response(items=items, total=total, page=page, size=size)
+
+
+@router.get("/user/{user_id}", response_model=List[IncidentRead])
+async def list_incidents_by_user(
+    user_id: str,
+    viewer: str = Depends(get_current_user_id),
+) -> List[IncidentRead]:
+    if user_id != viewer:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="You can only list your own incidents.")
+    await _assert_user_exists(user_id)
+    now_naive = to_utc_naive(utc_now())
+    rows = await database.fetch_all(
+        incidents_table.select()
+        .where(sa.and_(incidents_table.c.createdby == user_id, _visible_incidents(now_naive)))
+        .order_by(desc(incidents_table.c.datecreated))
+    )
+    return [_incident_row_to_read(dict(r)) for r in rows]
+
+
+@router.get("/count")
+async def count_incidents(
+    viewer: Optional[str] = Depends(get_current_user_id_optional),
+) -> dict:
+    _require_incident_read_auth(viewer)
+    now_naive = to_utc_naive(utc_now())
+    cnt_stmt = select(func.count()).select_from(incidents_table).where(_visible_incidents(now_naive))
+    row = await database.fetch_one(cnt_stmt)
+    c = int(row[0]) if row and row[0] is not None else 0
+    return {"count": c}
+
+
+async def _increment_upvotes(existing_id: str, updated_by: Optional[str]) -> IncidentRead:
+    now = utc_now()
+    row = await database.fetch_one(
+        incidents_table.select().where(sa.and_(incidents_table.c.id == existing_id, _not_deleted()))
+    )
+    if not row:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Incident not found.")
+    current = int(row["upvotes"] or 0)
+    await database.execute(
+        incidents_table.update()
+        .where(incidents_table.c.id == existing_id)
+        .values(
+            upvotes=current + 1,
+            dateupdated=to_utc_naive(now),
+            updatedby=updated_by,
+        )
+    )
+    refreshed = await database.fetch_one(incidents_table.select().where(incidents_table.c.id == existing_id))
+    return _incident_row_to_read(dict(refreshed))
+
+
+@router.post("/register", response_model=IncidentRead, status_code=status.HTTP_201_CREATED)
+async def register_incident(
+    request: Request,
+    incident: IncidentCreate,
+    user_id: str = Depends(get_current_user_id),
+    idempotency_key: Optional[str] = Header(None, alias="Idempotency-Key"),
+    client_request_id: Optional[str] = Header(None, alias="X-Client-Request-Id"),
+) -> IncidentRead:
+    settings = get_settings()
+    ip = request.client.host if request.client else "unknown"
+    lim = settings.INCIDENTS_REGISTER_RATE_LIMIT_PER_MINUTE
+    ok_ip, _ = incident_register_limiter.allow(f"ip:{ip}", limit=lim, window_seconds=60)
+    ok_user, _ = incident_register_limiter.allow(f"uid:{user_id}", limit=lim, window_seconds=60)
+    if not ok_ip or not ok_user:
+        raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail="Rate limit exceeded. Try again shortly.")
+
+    idem = (idempotency_key or client_request_id or "").strip()
+    if idem:
+        existing = await database.fetch_one(
+            incidents_table.select().where(
+                sa.and_(
+                    incidents_table.c.client_request_id == idem,
+                    _not_deleted(),
+                )
+            )
+        )
+        if existing and _row_is_valid_for_listing(dict(existing)):
+            return _incident_row_to_read(dict(existing))
+
+    await _assert_user_exists(user_id)
+    cat = await _get_category_or_404(incident.incident_category_id)
+    if str(cat.get("status") or "") == "0":
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Incident category is archived.")
+
+    g_date = utc_now()
+    g_date_naive = to_utc_naive(g_date)
+    time_window_minutes = 5
+    radius_m = 500.0
+    time_threshold = g_date - dt.timedelta(minutes=time_window_minutes)
+    time_threshold_naive = to_utc_naive(time_threshold)
+
+    j = incidents_table.join(
+        incident_categories_table,
+        incidents_table.c.incident_category_id == incident_categories_table.c.id,
+    )
+    candidate_query = (
+        select(
+            incidents_table.c.id,
+            incidents_table.c.name,
+            incidents_table.c.description,
+            incidents_table.c.isemergency,
+            incidents_table.c.iscityreport,
+            incidents_table.c.incident_category_id,
+            incidents_table.c.address,
+            incidents_table.c.addresslat,
+            incidents_table.c.addresslong,
+            incidents_table.c.upvotes,
+            incidents_table.c.createdby,
+            incidents_table.c.datecreated,
+            incidents_table.c.dateupdated,
+            incidents_table.c.updatedby,
+            incidents_table.c.status,
+            incidents_table.c.startdate,
+            incidents_table.c.enddate,
+            incident_categories_table.c.doesexpire.label("category_doesexpire"),
+            incident_categories_table.c.hourstoexpire.label("category_hourstoexpire"),
+        )
+        .select_from(j)
+        .where(
+            sa.and_(
+                incidents_table.c.incident_category_id == incident.incident_category_id,
+                _visible_incidents(to_utc_naive(g_date)),
+                sa.or_(
+                    incidents_table.c.datecreated >= time_threshold_naive,
+                    incidents_table.c.createdby == user_id,
+                ),
+            )
+        )
+        .order_by(desc(incidents_table.c.datecreated))
+    )
+    candidates = await database.fetch_all(candidate_query)
+
+    same_user_duplicate: Optional[dict] = None
+    nearby_same_category: Optional[tuple] = None
+
+    for row in candidates:
+        r = dict(row)
+        try:
+            row_lat = float(r["addresslat"]) if r["addresslat"] is not None else None
+            row_lon = float(r["addresslong"]) if r["addresslong"] is not None else None
+        except (TypeError, ValueError):
+            row_lat, row_lon = None, None
+
+        if row_lat is None or row_lon is None:
+            continue
+        if incident.addresslat is None or incident.addresslong is None:
+            continue
+
+        distance_m = haversine_distance_meters(
+            float(incident.addresslat), float(incident.addresslong), row_lat, row_lon
+        )
+        dc = r["datecreated"]
+        dc_aware = to_utc_aware(dc) if dc else None
+        minutes_diff = (
+            abs((g_date - dc_aware).total_seconds()) / 60.0 if dc_aware else 9999.0
+        )
+        is_same_user = r["createdby"] == user_id
+
+        if str(r["status"] or "") in ("0", "2"):
+            continue
+
+        if is_same_user and (distance_m <= radius_m or minutes_diff <= time_window_minutes):
+            same_user_duplicate = r
+            break
+
+        if (not is_same_user) and (distance_m <= radius_m):
+            if nearby_same_category is None:
+                nearby_same_category = (r, distance_m)
+            elif distance_m < nearby_same_category[1]:
+                nearby_same_category = (r, distance_m)
+
+    if same_user_duplicate is not None:
+        logger.info(
+            "incident_duplicate_merged reason=same_user existing_id=%s reporter=%s",
+            same_user_duplicate["id"],
+            user_id,
+        )
+        return await _increment_upvotes(same_user_duplicate["id"], user_id)
+
+    if nearby_same_category is not None:
+        existing, _ = nearby_same_category
+        logger.info(
+            "incident_duplicate_merged reason=nearby existing_id=%s reporter=%s",
+            existing["id"],
+            user_id,
+        )
+        return await _increment_upvotes(existing["id"], user_id)
+
+    incident_startdate = incident.startdate
+    incident_enddate = incident.enddate
+    if incident_startdate is not None:
+        incident_startdate = to_utc_naive(to_utc_aware(incident_startdate))
+    if incident_enddate is not None:
+        incident_enddate = to_utc_naive(to_utc_aware(incident_enddate))
+
+    if incident_startdate is None or incident_enddate is None:
+        if bool(cat["doesexpire"]) and cat["hourstoexpire"] is not None:
+            if incident_startdate is None:
+                incident_startdate = g_date_naive
+            if incident_enddate is None:
+                incident_enddate = to_utc_naive(g_date + dt.timedelta(hours=int(cat["hourstoexpire"])))
+
+    # Single enddate for listings: category window wins when doesexpire (same as legacy expiry column).
+    if bool(cat.get("doesexpire")) and cat.get("hourstoexpire") is not None:
+        incident_enddate = to_utc_naive(g_date + dt.timedelta(hours=int(cat["hourstoexpire"])))
+
+    # Default start to "now" (UTC, naive) when the client omits or sends null.
+    if incident_startdate is None:
+        incident_startdate = g_date_naive
+
+    new_id = str(uuid.uuid4())
+    status_val = incident.status.value
+    cause_val = incident.cause
+    fulldisruption_val = incident.fulldisruption
+
+    insert_vals = {
+        "id": new_id,
+        "name": incident.name,
+        "description": incident.description,
+        "isemergency": incident.isemergency,
+        "iscityreport": incident.iscityreport,
+        "incident_category_id": incident.incident_category_id,
+        "address": incident.address,
+        "addresslat": incident.addresslat,
+        "addresslong": incident.addresslong,
+        "createdby": user_id,
+        "datecreated": g_date_naive,
+        "status": status_val,
+        "startdate": incident_startdate,
+        "enddate": incident_enddate,
+        "cause": cause_val,
+        "fulldisruption": fulldisruption_val,
+        "decibels": incident.decibels,
+        "dateupdated": g_date_naive,
+        "updatedby": user_id,
+        "upvotes": 0,
+    }
+    if idem:
+        insert_vals["client_request_id"] = idem
+
+    await database.execute(incidents_table.insert().values(**insert_vals))
+    row = await database.fetch_one(incidents_table.select().where(incidents_table.c.id == new_id))
+    if not row:
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Incident not created.")
+    return _incident_row_to_read(dict(row))
+
+
+async def _fetch_incident_detail(incident_id: str) -> IncidentDetailRead:
+    now_naive = to_utc_naive(utc_now())
+    row = await database.fetch_one(
+        incidents_table.select().where(sa.and_(incidents_table.c.id == incident_id, _visible_incidents(now_naive)))
+    )
+    if not row:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Incident not found or no longer active (expired).",
+        )
+    base = _incident_row_to_read(dict(row))
+    atts = await database.fetch_all(
+        incident_attachments_table.select()
+        .where(incident_attachments_table.c.incident_id == incident_id)
+        .order_by(incident_attachments_table.c.sort_order, incident_attachments_table.c.datecreated)
+    )
+    attachments = [_attachment_row_to_read(dict(a)) for a in atts]
+    return IncidentDetailRead(**base.model_dump(), attachments=attachments)
+
+
+async def _notify_if_terminal(prev_status: Optional[str], new_status: str, row: dict) -> None:
+    if prev_status == new_status:
+        return
+    if str(new_status) not in ("0", "2", "3"):
+        return
+    await notify_incident_status_change(
+        reporter_user_id=row.get("createdby"),
+        incident_name=row.get("name") or "Incident",
+        incident_id=row["id"],
+        new_status=str(new_status),
+    )
+
+
+@router.post("/archive", response_model=IncidentRead)
+async def archive_incident(
+    body: IncidentStatusPayload,
+    user_id: str = Depends(get_current_user_id),
+) -> IncidentRead:
+    prev = await database.fetch_one(incidents_table.select().where(incidents_table.c.id == body.id))
+    if not prev:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Incident not found.")
+    now = utc_now()
+    ub = body.updatedby or user_id
+    await database.execute(
+        incidents_table.update()
+        .where(incidents_table.c.id == body.id)
+        .values(status="0", updatedby=ub, dateupdated=to_utc_naive(now))
+    )
+    row = await database.fetch_one(incidents_table.select().where(incidents_table.c.id == body.id))
+    assert row
+    d = dict(row)
+    await _notify_if_terminal(str(prev["status"]), "0", d)
+    return _incident_row_to_read(d)
+
+
+@router.post("/restore", response_model=IncidentRead)
+async def restore_incident(
+    body: IncidentStatusPayload,
+    user_id: str = Depends(get_current_user_id),
+) -> IncidentRead:
+    prev = await database.fetch_one(incidents_table.select().where(incidents_table.c.id == body.id))
+    if not prev:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Incident not found.")
+    now = utc_now()
+    ub = body.updatedby or user_id
+    await database.execute(
+        incidents_table.update()
+        .where(incidents_table.c.id == body.id)
+        .values(status="1", updatedby=ub, dateupdated=to_utc_naive(now))
+    )
+    row = await database.fetch_one(incidents_table.select().where(incidents_table.c.id == body.id))
+    assert row
+    return _incident_row_to_read(dict(row))
+
+
+@router.post("/resolve", response_model=IncidentRead)
+async def resolve_incident(
+    body: IncidentStatusPayload,
+    user_id: str = Depends(get_current_user_id),
+) -> IncidentRead:
+    prev = await database.fetch_one(incidents_table.select().where(incidents_table.c.id == body.id))
+    if not prev:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Incident not found.")
+    now = utc_now()
+    ub = body.updatedby or user_id
+    await database.execute(
+        incidents_table.update()
+        .where(incidents_table.c.id == body.id)
+        .values(status="2", updatedby=ub, dateupdated=to_utc_naive(now))
+    )
+    row = await database.fetch_one(incidents_table.select().where(incidents_table.c.id == body.id))
+    assert row
+    d = dict(row)
+    await _notify_if_terminal(str(prev["status"]), "2", d)
+    return _incident_row_to_read(d)
+
+
+@router.post("/reject", response_model=IncidentRead)
+async def reject_incident(
+    body: IncidentStatusPayload,
+    user_id: str = Depends(get_current_user_id),
+) -> IncidentRead:
+    prev = await database.fetch_one(incidents_table.select().where(incidents_table.c.id == body.id))
+    if not prev:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Incident not found.")
+    now = utc_now()
+    ub = body.updatedby or user_id
+    await database.execute(
+        incidents_table.update()
+        .where(incidents_table.c.id == body.id)
+        .values(status="3", updatedby=ub, dateupdated=to_utc_naive(now))
+    )
+    row = await database.fetch_one(incidents_table.select().where(incidents_table.c.id == body.id))
+    assert row
+    d = dict(row)
+    await _notify_if_terminal(str(prev["status"]), "3", d)
+    return _incident_row_to_read(d)
+
+
+@router.post("/state", response_model=IncidentRead)
+async def set_incident_state(
+    body: IncidentSetStatusPayload,
+    user_id: str = Depends(get_current_user_id),
+) -> IncidentRead:
+    prev = await database.fetch_one(incidents_table.select().where(incidents_table.c.id == body.id))
+    if not prev:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Incident not found.")
+    now = utc_now()
+    ub = body.updatedby or user_id
+    nv = body.status.value
+    await database.execute(
+        incidents_table.update()
+        .where(incidents_table.c.id == body.id)
+        .values(status=nv, updatedby=ub, dateupdated=to_utc_naive(now))
+    )
+    row = await database.fetch_one(incidents_table.select().where(incidents_table.c.id == body.id))
+    assert row
+    d = dict(row)
+    await _notify_if_terminal(str(prev["status"]), nv, d)
+    return _incident_row_to_read(d)
+
+
+@router.post("/{incident_id}/attachments", response_model=IncidentAttachmentRead, status_code=status.HTTP_201_CREATED)
+async def add_incident_attachment(
+    incident_id: str,
+    payload: IncidentAttachmentCreate,
+    user_id: str = Depends(get_current_user_id),
+) -> IncidentAttachmentRead:
+    row = await database.fetch_one(
+        incidents_table.select().where(sa.and_(incidents_table.c.id == incident_id, _not_deleted()))
+    )
+    if not row:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Incident not found.")
+    aid = str(uuid.uuid4())
+    now = utc_now()
+    await database.execute(
+        incident_attachments_table.insert().values(
+            id=aid,
+            incident_id=incident_id,
+            url=payload.url,
+            mime_type=payload.mime_type,
+            attachment_type=payload.attachment_type.value,
+            sort_order=payload.sort_order,
+            datecreated=to_utc_naive(now),
+            createdby=user_id,
+        )
+    )
+    r = await database.fetch_one(incident_attachments_table.select().where(incident_attachments_table.c.id == aid))
+    if not r:
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Attachment not created.")
+    return _attachment_row_to_read(dict(r))
+
+
+@router.get("/{incident_id}/attachments", response_model=List[IncidentAttachmentRead])
+async def list_incident_attachments(
+    incident_id: str,
+    viewer: Optional[str] = Depends(get_current_user_id_optional),
+) -> List[IncidentAttachmentRead]:
+    _require_incident_read_auth(viewer)
+    now_naive = to_utc_naive(utc_now())
+    exists = await database.fetch_one(
+        incidents_table.select().where(sa.and_(incidents_table.c.id == incident_id, _visible_incidents(now_naive)))
+    )
+    if not exists:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Incident not found.")
+    rows = await database.fetch_all(
+        incident_attachments_table.select()
+        .where(incident_attachments_table.c.incident_id == incident_id)
+        .order_by(incident_attachments_table.c.sort_order, incident_attachments_table.c.datecreated)
+    )
+    return [_attachment_row_to_read(dict(r)) for r in rows]
+
+
+@router.delete("/{incident_id}/attachments/{attachment_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_incident_attachment(
+    incident_id: str,
+    attachment_id: str,
+    _user_id: str = Depends(get_current_user_id),
+) -> None:
+    row = await database.fetch_one(
+        incident_attachments_table.select().where(
+            sa.and_(
+                incident_attachments_table.c.id == attachment_id,
+                incident_attachments_table.c.incident_id == incident_id,
+            )
+        )
+    )
+    if not row:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Attachment not found.")
+    await database.execute(
+        incident_attachments_table.delete().where(incident_attachments_table.c.id == attachment_id)
+    )
+
+
+@router.get("/{incident_id}", response_model=IncidentDetailRead)
+async def get_incident(
+    incident_id: str,
+    viewer: Optional[str] = Depends(get_current_user_id_optional),
+) -> IncidentDetailRead:
+    _require_incident_read_auth(viewer)
+    return await _fetch_incident_detail(incident_id)
+
+
+@router.patch("/{incident_id}", response_model=IncidentRead)
+async def update_incident(
+    incident_id: str,
+    payload: IncidentUpdate,
+    user_id: str = Depends(get_current_user_id),
+) -> IncidentRead:
+    row = await database.fetch_one(
+        incidents_table.select().where(sa.and_(incidents_table.c.id == incident_id, _not_deleted()))
+    )
+    if not row:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Incident not found.")
+    updates = payload.model_dump(exclude_unset=True)
+    if not updates:
+        return _incident_row_to_read(dict(row))
+    if "incident_category_id" in updates and updates["incident_category_id"]:
+        ncat = await _get_category_or_404(updates["incident_category_id"])
+        if "enddate" not in updates:
+            if bool(ncat.get("doesexpire")) and ncat.get("hourstoexpire") is not None:
+                dc_a = to_utc_aware(row["datecreated"])
+                updates["enddate"] = to_utc_naive(
+                    dc_a + dt.timedelta(hours=int(ncat["hourstoexpire"]))
+                )
+            else:
+                updates["enddate"] = None
+    now = utc_now()
+    updates["dateupdated"] = to_utc_naive(now)
+    updates["updatedby"] = updates.get("updatedby") or user_id
+    allowed = set(incidents_table.c.keys())
+    filtered = {k: v for k, v in updates.items() if k in allowed}
+    await database.execute(incidents_table.update().where(incidents_table.c.id == incident_id).values(**filtered))
+    updated = await database.fetch_one(incidents_table.select().where(incidents_table.c.id == incident_id))
+    return _incident_row_to_read(dict(updated))
+
+
+@router.delete("/{incident_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_incident(
+    incident_id: str,
+    hard: bool = Query(False, description="Permanently delete row (admin/maintenance). Default is soft-delete."),
+    _user_id: str = Depends(get_current_user_id),
+) -> None:
+    row = await database.fetch_one(incidents_table.select().where(incidents_table.c.id == incident_id))
+    if not row:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Incident not found.")
+    if hard:
+        await database.execute(incident_attachments_table.delete().where(incident_attachments_table.c.incident_id == incident_id))
+        await database.execute(incidents_table.delete().where(incidents_table.c.id == incident_id))
+        return
+    now = utc_now()
+    await database.execute(
+        incidents_table.update()
+        .where(incidents_table.c.id == incident_id)
+        .values(datedeleted=to_utc_naive(now), dateupdated=to_utc_naive(now), updatedby=_user_id)
+    )

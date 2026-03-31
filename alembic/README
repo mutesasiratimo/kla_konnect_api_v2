@@ -1,0 +1,10 @@
+Generic single-database configuration for DMMP API v2.
+
+- DB URL is read from app config (get_settings().DATABASE_URL) in env.py.
+- All models are imported in env.py so target_metadata is populated for autogenerate.
+
+Commands:
+  alembic upgrade head     # apply all migrations
+  alembic downgrade -1     # rollback one revision
+  alembic revision -m "msg" --autogenerate   # generate new migration from model changes
+  alembic current         # show current revision

@@ -1,0 +1,22 @@
+# Git / IDE
+.git
+.gitignore
+.cursor
+*.md
+.env
+.env.*
+
+# Python
+__pycache__
+*.py[cod]
+*$py.class
+.pytest_cache
+.mypy_cache
+.ruff_cache
+venv
+.venv
+*.egg-info
+
+# Local DB / artifacts
+*.db
+*.sqlite3

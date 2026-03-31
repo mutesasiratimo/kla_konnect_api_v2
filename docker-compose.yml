@@ -1,0 +1,60 @@
+services:
+  db:
+    image: postgres:16-alpine
+    container_name: dmmp_v2_db
+    environment:
+      POSTGRES_DB: dmmp_v2
+      POSTGRES_USER: dmmp_user
+      POSTGRES_PASSWORD: "dmmp_password"
+    volumes:
+      - dmmp_v2_db_data:/var/lib/postgresql/data
+    ports:
+      - "5434:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U dmmp_user -d dmmp_v2"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  api:
+    build: .
+    container_name: dmmp_v2_api
+    working_dir: /app
+    depends_on:
+      db:
+        condition: service_healthy
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql+psycopg2://dmmp_user:dmmp_password@db:5432/dmmp_v2
+    volumes:
+      - dmmp_v2_uploads_data:/app/static/uploads
+    ports:
+      - "8041:8040"
+    restart: unless-stopped
+    command: >
+      sh -c "uvicorn app.main:app --host 0.0.0.0 --port 8040"
+
+  pgadmin:
+    image: dpage/pgadmin4:latest
+    container_name: dmmp_v2_pgadmin
+    environment:
+      PGADMIN_DEFAULT_EMAIL: admin@dmmp.com
+      PGADMIN_DEFAULT_PASSWORD: "pgadmin_password"
+      PGADMIN_CONFIG_SERVER_MODE: "False"
+      PGADMIN_CONFIG_MASTER_PASSWORD_REQUIRED: "False"
+    volumes:
+      - dmmp_v2_pgadmin_data:/var/lib/pgadmin
+      - ./pgadmin_servers.json:/pgadmin4/servers.json:ro
+    ports:
+      - "5050:80"
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  dmmp_v2_db_data:
+  dmmp_v2_pgadmin_data:
+  dmmp_v2_uploads_data:
