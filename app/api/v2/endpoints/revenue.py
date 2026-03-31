@@ -1,9 +1,11 @@
 import datetime as dt
+import calendar
 import uuid
 from typing import List
 
 import sqlalchemy as sa
 from fastapi import APIRouter, HTTPException, Query, status
+from pydantic import BaseModel
 
 from app.auth.security import hash_onboarding_password
 from app.core.datetime_utils import to_utc_aware, to_utc_naive, utc_now
@@ -21,6 +23,7 @@ from app.models.revenue import (
     UserOnboardingInput,
     RevenueSubscriptionCreate,
     RevenueSubscriptionRead,
+    RevenueSubscriptionUpdate,
     RevenueStreamOperatorCreate,
     RevenueStreamOperatorRead,
     revenue_categories_table,
@@ -32,12 +35,167 @@ from app.models.revenue import (
 from app.models.user import users_table, roles_table, user_roles_table
 from app.models.wallet import wallets_table
 from app.models.pagination import PaginatedResponse, build_paginated_response
+from app.models.subscription_package import subscription_packages_table
 from app.services.notifications import notify_revenue_stream_onboard
 
 
 metadata.create_all(bind=engine)
 
 router = APIRouter(prefix="/revenue", tags=["revenue"])
+
+
+def _normalize_duration_keyword(value: str | None) -> str:
+    v = (value or "").strip().lower()
+    allowed = {"weekly", "monthly", "quarterly", "bi-annual", "annually"}
+    if v not in allowed:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Duration/frequency must be one of: weekly, monthly, quarterly, bi-annual, annually.",
+        )
+    return v
+
+
+def _add_months(start: dt.datetime, months: int) -> dt.datetime:
+    """Calendar-aware month addition (handles month lengths and leap years)."""
+    month_index = start.month - 1 + months
+    year = start.year + month_index // 12
+    month = month_index % 12 + 1
+    max_day = calendar.monthrange(year, month)[1]
+    day = min(start.day, max_day)
+    return start.replace(year=year, month=month, day=day)
+
+
+def _compute_subscription_window(start_at: dt.datetime, duration: str) -> tuple[dt.datetime, int]:
+    if duration == "weekly":
+        end_at = start_at + dt.timedelta(days=7)
+    elif duration == "monthly":
+        end_at = _add_months(start_at, 1)
+    elif duration == "quarterly":
+        end_at = _add_months(start_at, 3)
+    elif duration == "bi-annual":
+        end_at = _add_months(start_at, 6)
+    elif duration == "annually":
+        end_at = _add_months(start_at, 12)
+    else:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Unsupported duration/frequency.")
+    frequency_days = (end_at - start_at).days
+    return end_at, frequency_days
+
+
+class SubscriptionComplianceSummaryRow(BaseModel):
+    subcategory_id: str
+    subcategory_name: str
+    total_registered: int
+    total_compliant: int
+    total_uncompliant: int
+    compliance_rate: float
+    revenue_collected: float
+    arrears: float
+
+
+class StreamComplianceRow(BaseModel):
+    revenue_stream_id: str
+    stream_name: str | None = None
+    subcategory_id: str | None = None
+    has_active_subscription: bool
+    is_compliant: bool
+    active_subscription_amount: float
+    active_subscription_amount_paid: float
+    arrears: float
+
+
+def _is_active_in_window(sub: dict, at_time: dt.datetime) -> bool:
+    if not bool(sub.get("is_active")):
+        return False
+    start_date = sub.get("start_date")
+    end_date = sub.get("end_date")
+    if start_date is not None and to_utc_aware(start_date) > at_time:
+        return False
+    if end_date is not None and to_utc_aware(end_date) < at_time:
+        return False
+    return True
+
+
+async def _is_stream_compliant(
+    stream_id: str,
+    *,
+    from_date: dt.datetime | None = None,
+    to_date: dt.datetime | None = None,
+    at_time: dt.datetime | None = None,
+) -> tuple[bool, bool, float, float]:
+    q = revenue_subscriptions_table.select().where(
+        sa.and_(
+            revenue_subscriptions_table.c.revenue_stream_id == stream_id,
+            revenue_subscriptions_table.c.is_active.is_(True),
+            revenue_subscriptions_table.c.datedeleted.is_(None),
+        )
+    )
+    if from_date is not None:
+        q = q.where(revenue_subscriptions_table.c.datecreated >= to_utc_naive(to_utc_aware(from_date)))
+    if to_date is not None:
+        q = q.where(revenue_subscriptions_table.c.datecreated <= to_utc_naive(to_utc_aware(to_date)))
+    rows = await database.fetch_all(q.order_by(revenue_subscriptions_table.c.datecreated.desc()))
+    now_ref = to_utc_aware(at_time) if at_time is not None else utc_now()
+    active_sub = None
+    for r in rows:
+        d = dict(r)
+        if _is_active_in_window(d, now_ref):
+            active_sub = d
+            break
+    if not active_sub:
+        return False, False, 0.0, 0.0
+    amount = float(active_sub.get("amount") or 0)
+    paid = float(active_sub.get("amount_paid") or 0)
+    return True, paid >= amount, amount, paid
+
+
+async def _build_subcategory_compliance_summary(
+    *,
+    from_date: dt.datetime | None = None,
+    to_date: dt.datetime | None = None,
+    at_time: dt.datetime | None = None,
+) -> list[SubscriptionComplianceSummaryRow]:
+    subcategories = await database.fetch_all(
+        revenue_subcategories_table.select().where(revenue_subcategories_table.c.datedeleted.is_(None))
+    )
+    results: list[SubscriptionComplianceSummaryRow] = []
+    for sub in subcategories:
+        sub_id = sub["id"]
+        streams = await database.fetch_all(
+            revenue_streams_table.select().where(
+                sa.and_(
+                    revenue_streams_table.c.subcategory_id == sub_id,
+                    revenue_streams_table.c.datedeleted.is_(None),
+                )
+            )
+        )
+        total_registered = len(streams)
+        total_compliant = 0
+        revenue_collected = 0.0
+        arrears = 0.0
+        for st in streams:
+            _, is_compliant, amount, paid = await _is_stream_compliant(
+                st["id"], from_date=from_date, to_date=to_date, at_time=at_time
+            )
+            if is_compliant:
+                total_compliant += 1
+            revenue_collected += paid
+            arrears += max(amount - paid, 0.0)
+        total_uncompliant = max(total_registered - total_compliant, 0)
+        compliance_rate = round((total_compliant / total_registered) * 100, 2) if total_registered else 0.0
+        results.append(
+            SubscriptionComplianceSummaryRow(
+                subcategory_id=sub_id,
+                subcategory_name=sub["name"],
+                total_registered=total_registered,
+                total_compliant=total_compliant,
+                total_uncompliant=total_uncompliant,
+                compliance_rate=compliance_rate,
+                revenue_collected=round(revenue_collected, 2),
+                arrears=round(arrears, 2),
+            )
+        )
+    return results
 
 
 def _subcategory_row_to_read(row) -> RevenueSubcategoryRead:
@@ -770,6 +928,40 @@ async def create_subscription(payload: RevenueSubscriptionCreate) -> RevenueSubs
         )
         if not stream:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Unknown revenue_stream_id.")
+        unpaid_existing = await database.fetch_one(
+            revenue_subscriptions_table.select().where(
+                sa.and_(
+                    revenue_subscriptions_table.c.revenue_stream_id == payload.revenue_stream_id,
+                    revenue_subscriptions_table.c.datedeleted.is_(None),
+                    revenue_subscriptions_table.c.amount > sa.func.coalesce(revenue_subscriptions_table.c.amount_paid, 0),
+                )
+            )
+        )
+        if unpaid_existing:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    "Cannot create a new subscription for this revenue_stream_id while "
+                    "a previous subscription has outstanding balance (amount > amount_paid)."
+                ),
+            )
+
+    package_row = None
+    if payload.package_id:
+        package_row = await database.fetch_one(
+            subscription_packages_table.select().where(
+                sa.and_(
+                    subscription_packages_table.c.id == payload.package_id,
+                    subscription_packages_table.c.datedeleted.is_(None),
+                )
+            )
+        )
+        if not package_row:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Unknown package_id.")
+
+    duration_keyword = _normalize_duration_keyword(package_row["duration"] if package_row else payload.frequency)
+    start_at = to_utc_aware(payload.start_date) if payload.start_date else utc_now()
+    end_at, frequency_days = _compute_subscription_window(start_at, duration_keyword)
 
     now = utc_now()
     sub_id = str(uuid.uuid4())
@@ -777,12 +969,14 @@ async def create_subscription(payload: RevenueSubscriptionCreate) -> RevenueSubs
         id=sub_id,
         category_id=payload.category_id,
         revenue_stream_id=payload.revenue_stream_id,
-        amount=payload.amount,
+        package_id=payload.package_id,
+        amount=float(package_row["cost"]) if package_row else payload.amount,
+        amount_paid=payload.amount_paid,
         currency=payload.currency,
-        frequency=payload.frequency,
-        frequency_days=payload.frequency_days,
-        start_date=to_utc_naive(to_utc_aware(payload.start_date)) if payload.start_date else None,
-        end_date=to_utc_naive(to_utc_aware(payload.end_date)) if payload.end_date else None,
+        frequency=duration_keyword,
+        frequency_days=frequency_days,
+        start_date=to_utc_naive(start_at),
+        end_date=to_utc_naive(end_at),
         is_active=True,
         datecreated=to_utc_naive(now),
         createdby="system",
@@ -800,7 +994,9 @@ async def create_subscription(payload: RevenueSubscriptionCreate) -> RevenueSubs
         id=row["id"],
         category_id=row["category_id"],
         revenue_stream_id=row["revenue_stream_id"],
+        package_id=row["package_id"],
         amount=row["amount"],
+        amount_paid=row["amount_paid"],
         currency=row["currency"],
         frequency=row["frequency"],
         frequency_days=row["frequency_days"],
@@ -820,7 +1016,9 @@ async def list_subscriptions() -> List[RevenueSubscriptionRead]:
             id=row["id"],
             category_id=row["category_id"],
             revenue_stream_id=row["revenue_stream_id"],
+            package_id=row["package_id"],
             amount=row["amount"],
+            amount_paid=row["amount_paid"],
             currency=row["currency"],
             frequency=row["frequency"],
             frequency_days=row["frequency_days"],
@@ -830,6 +1028,343 @@ async def list_subscriptions() -> List[RevenueSubscriptionRead]:
         )
         for row in rows
     ]
+
+
+@router.get("/subscriptions/paginated", response_model=PaginatedResponse[RevenueSubscriptionRead])
+async def list_subscriptions_paginated(
+    category_id: str | None = Query(None),
+    revenue_stream_id: str | None = Query(None),
+    is_active: bool | None = Query(None),
+    page: int = Query(1, ge=1),
+    size: int = Query(20, ge=1, le=200),
+) -> PaginatedResponse[RevenueSubscriptionRead]:
+    conditions = [revenue_subscriptions_table.c.datedeleted.is_(None)]
+    if category_id:
+        conditions.append(revenue_subscriptions_table.c.category_id == category_id)
+    if revenue_stream_id:
+        conditions.append(revenue_subscriptions_table.c.revenue_stream_id == revenue_stream_id)
+    if is_active is not None:
+        conditions.append(revenue_subscriptions_table.c.is_active == is_active)
+    where_clause = sa.and_(*conditions)
+
+    total_row = await database.fetch_one(
+        sa.select(sa.func.count()).select_from(revenue_subscriptions_table).where(where_clause)
+    )
+    total = int(total_row[0]) if total_row and total_row[0] is not None else 0
+    offset = (page - 1) * size
+    rows = await database.fetch_all(
+        revenue_subscriptions_table.select()
+        .where(where_clause)
+        .order_by(revenue_subscriptions_table.c.datecreated.desc())
+        .limit(size)
+        .offset(offset)
+    )
+    items = [
+        RevenueSubscriptionRead(
+            id=row["id"],
+            category_id=row["category_id"],
+            revenue_stream_id=row["revenue_stream_id"],
+            package_id=row["package_id"],
+            amount=row["amount"],
+            amount_paid=row["amount_paid"],
+            currency=row["currency"],
+            frequency=row["frequency"],
+            frequency_days=row["frequency_days"],
+            start_date=row["start_date"],
+            end_date=row["end_date"],
+            is_active=row["is_active"],
+        )
+        for row in rows
+    ]
+    return build_paginated_response(items=items, total=total, page=page, size=size)
+
+
+@router.get(
+    "/subscriptions/summary/subcategories",
+    response_model=PaginatedResponse[SubscriptionComplianceSummaryRow],
+)
+async def subscriptions_summary_by_subcategory(
+    from_date: dt.datetime | None = Query(None),
+    to_date: dt.datetime | None = Query(None),
+    as_of: dt.datetime | None = Query(None),
+    page: int = Query(1, ge=1),
+    size: int = Query(20, ge=1, le=200),
+) -> PaginatedResponse[SubscriptionComplianceSummaryRow]:
+    if from_date and to_date and from_date > to_date:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="from_date cannot be after to_date.")
+    rows = await _build_subcategory_compliance_summary(from_date=from_date, to_date=to_date, at_time=as_of)
+    total = len(rows)
+    start = (page - 1) * size
+    end = start + size
+    return build_paginated_response(items=rows[start:end], total=total, page=page, size=size)
+
+
+@router.get("/subscriptions/by-subcategory/{subcategory_id}", response_model=List[RevenueSubscriptionRead])
+async def list_subscriptions_by_subcategory(subcategory_id: str) -> List[RevenueSubscriptionRead]:
+    stream_ids = await database.fetch_all(
+        sa.select(revenue_streams_table.c.id).where(
+            sa.and_(
+                revenue_streams_table.c.subcategory_id == subcategory_id,
+                revenue_streams_table.c.datedeleted.is_(None),
+            )
+        )
+    )
+    ids = [r["id"] for r in stream_ids]
+    if not ids:
+        return []
+    rows = await database.fetch_all(
+        revenue_subscriptions_table.select().where(
+            sa.and_(
+                revenue_subscriptions_table.c.revenue_stream_id.in_(ids),
+                revenue_subscriptions_table.c.datedeleted.is_(None),
+            )
+        )
+    )
+    return [
+        RevenueSubscriptionRead(
+            id=row["id"],
+            category_id=row["category_id"],
+            revenue_stream_id=row["revenue_stream_id"],
+            package_id=row["package_id"],
+            amount=row["amount"],
+            amount_paid=row["amount_paid"],
+            currency=row["currency"],
+            frequency=row["frequency"],
+            frequency_days=row["frequency_days"],
+            start_date=row["start_date"],
+            end_date=row["end_date"],
+            is_active=row["is_active"],
+        )
+        for row in rows
+    ]
+
+
+@router.get("/subscriptions/by-stream/{revenue_stream_id}", response_model=List[RevenueSubscriptionRead])
+async def list_subscriptions_by_stream(revenue_stream_id: str) -> List[RevenueSubscriptionRead]:
+    rows = await database.fetch_all(
+        revenue_subscriptions_table.select().where(
+            sa.and_(
+                revenue_subscriptions_table.c.revenue_stream_id == revenue_stream_id,
+                revenue_subscriptions_table.c.datedeleted.is_(None),
+            )
+        )
+    )
+    return [
+        RevenueSubscriptionRead(
+            id=row["id"],
+            category_id=row["category_id"],
+            revenue_stream_id=row["revenue_stream_id"],
+            package_id=row["package_id"],
+            amount=row["amount"],
+            amount_paid=row["amount_paid"],
+            currency=row["currency"],
+            frequency=row["frequency"],
+            frequency_days=row["frequency_days"],
+            start_date=row["start_date"],
+            end_date=row["end_date"],
+            is_active=row["is_active"],
+        )
+        for row in rows
+    ]
+
+
+@router.get("/subscriptions/enforcement/uncompliant-streams", response_model=PaginatedResponse[StreamComplianceRow])
+async def list_uncompliant_streams(
+    subcategory_id: str | None = Query(None),
+    from_date: dt.datetime | None = Query(None),
+    to_date: dt.datetime | None = Query(None),
+    as_of: dt.datetime | None = Query(None),
+    page: int = Query(1, ge=1),
+    size: int = Query(20, ge=1, le=200),
+) -> PaginatedResponse[StreamComplianceRow]:
+    if from_date and to_date and from_date > to_date:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="from_date cannot be after to_date.")
+    q = revenue_streams_table.select().where(revenue_streams_table.c.datedeleted.is_(None))
+    if subcategory_id:
+        q = q.where(revenue_streams_table.c.subcategory_id == subcategory_id)
+    streams = await database.fetch_all(q)
+    out: list[StreamComplianceRow] = []
+    for st in streams:
+        has_active, is_compliant, amount, paid = await _is_stream_compliant(
+            st["id"], from_date=from_date, to_date=to_date, at_time=as_of
+        )
+        if not is_compliant:
+            out.append(
+                StreamComplianceRow(
+                    revenue_stream_id=st["id"],
+                    stream_name=st["name"],
+                    subcategory_id=st["subcategory_id"],
+                    has_active_subscription=has_active,
+                    is_compliant=False,
+                    active_subscription_amount=round(amount, 2),
+                    active_subscription_amount_paid=round(paid, 2),
+                    arrears=round(max(amount - paid, 0), 2),
+                )
+            )
+    total = len(out)
+    start = (page - 1) * size
+    end = start + size
+    return build_paginated_response(items=out[start:end], total=total, page=page, size=size)
+
+
+@router.get("/subscriptions/{subscription_id}", response_model=RevenueSubscriptionRead)
+async def get_subscription(subscription_id: str) -> RevenueSubscriptionRead:
+    row = await database.fetch_one(
+        revenue_subscriptions_table.select().where(
+            sa.and_(
+                revenue_subscriptions_table.c.id == subscription_id,
+                revenue_subscriptions_table.c.datedeleted.is_(None),
+            )
+        )
+    )
+    if not row:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Subscription not found.")
+    return RevenueSubscriptionRead(
+        id=row["id"],
+        category_id=row["category_id"],
+        revenue_stream_id=row["revenue_stream_id"],
+        package_id=row["package_id"],
+        amount=row["amount"],
+        amount_paid=row["amount_paid"],
+        currency=row["currency"],
+        frequency=row["frequency"],
+        frequency_days=row["frequency_days"],
+        start_date=row["start_date"],
+        end_date=row["end_date"],
+        is_active=row["is_active"],
+    )
+
+
+@router.patch("/subscriptions/{subscription_id}", response_model=RevenueSubscriptionRead)
+async def update_subscription(subscription_id: str, payload: RevenueSubscriptionUpdate) -> RevenueSubscriptionRead:
+    row = await database.fetch_one(
+        revenue_subscriptions_table.select().where(
+            sa.and_(
+                revenue_subscriptions_table.c.id == subscription_id,
+                revenue_subscriptions_table.c.datedeleted.is_(None),
+            )
+        )
+    )
+    if not row:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Subscription not found.")
+
+    updates = payload.model_dump(exclude_unset=True)
+    if "category_id" in updates and updates["category_id"]:
+        category = await database.fetch_one(
+            revenue_categories_table.select().where(
+                sa.and_(
+                    revenue_categories_table.c.id == updates["category_id"],
+                    revenue_categories_table.c.datedeleted.is_(None),
+                )
+            )
+        )
+        if not category:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Unknown category_id.")
+    if "revenue_stream_id" in updates and updates["revenue_stream_id"]:
+        stream = await database.fetch_one(
+            revenue_streams_table.select().where(
+                sa.and_(
+                    revenue_streams_table.c.id == updates["revenue_stream_id"],
+                    revenue_streams_table.c.datedeleted.is_(None),
+                )
+            )
+        )
+        if not stream:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Unknown revenue_stream_id.")
+    package_row = None
+    if "package_id" in updates and updates["package_id"]:
+        package_row = await database.fetch_one(
+            subscription_packages_table.select().where(
+                sa.and_(
+                    subscription_packages_table.c.id == updates["package_id"],
+                    subscription_packages_table.c.datedeleted.is_(None),
+                )
+            )
+        )
+        if not package_row:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Unknown package_id.")
+        # Keep subscription amount aligned with package amount when package is set/changed.
+        updates["amount"] = float(package_row["cost"])
+    if "start_date" in updates and updates["start_date"] is not None:
+        updates["start_date"] = to_utc_naive(to_utc_aware(updates["start_date"]))
+    if "end_date" in updates and updates["end_date"] is not None:
+        updates["end_date"] = to_utc_naive(to_utc_aware(updates["end_date"]))
+
+    # Keep frequency text aligned with duration keyword and recompute frequency_days/end_date.
+    if "package_id" in updates or "frequency" in updates or "start_date" in updates:
+        effective_frequency = (
+            _normalize_duration_keyword(package_row["duration"])
+            if package_row
+            else _normalize_duration_keyword(updates.get("frequency", row["frequency"]))
+        )
+        if "start_date" in updates:
+            base_start = to_utc_aware(updates["start_date"])
+        else:
+            base_start = to_utc_aware(row["start_date"]) if row["start_date"] else utc_now()
+        end_at, frequency_days = _compute_subscription_window(base_start, effective_frequency)
+        updates["frequency"] = effective_frequency
+        updates["frequency_days"] = frequency_days
+        updates["end_date"] = to_utc_naive(end_at)
+
+    if not updates:
+        return RevenueSubscriptionRead(
+            id=row["id"],
+            category_id=row["category_id"],
+            revenue_stream_id=row["revenue_stream_id"],
+            package_id=row["package_id"],
+            amount=row["amount"],
+            amount_paid=row["amount_paid"],
+            currency=row["currency"],
+            frequency=row["frequency"],
+            frequency_days=row["frequency_days"],
+            start_date=row["start_date"],
+            end_date=row["end_date"],
+            is_active=row["is_active"],
+        )
+
+    updates["dateupdated"] = to_utc_naive(utc_now())
+    updates["updatedby"] = "system"
+    await database.execute(
+        revenue_subscriptions_table.update()
+        .where(revenue_subscriptions_table.c.id == subscription_id)
+        .values(**updates)
+    )
+    updated = await database.fetch_one(
+        revenue_subscriptions_table.select().where(revenue_subscriptions_table.c.id == subscription_id)
+    )
+    return RevenueSubscriptionRead(
+        id=updated["id"],
+        category_id=updated["category_id"],
+        revenue_stream_id=updated["revenue_stream_id"],
+        package_id=updated["package_id"],
+        amount=updated["amount"],
+        amount_paid=updated["amount_paid"],
+        currency=updated["currency"],
+        frequency=updated["frequency"],
+        frequency_days=updated["frequency_days"],
+        start_date=updated["start_date"],
+        end_date=updated["end_date"],
+        is_active=updated["is_active"],
+    )
+
+
+@router.delete("/subscriptions/{subscription_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_subscription(subscription_id: str, hard: bool = Query(False)) -> None:
+    row = await database.fetch_one(
+        revenue_subscriptions_table.select().where(revenue_subscriptions_table.c.id == subscription_id)
+    )
+    if not row:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Subscription not found.")
+    if hard:
+        await database.execute(
+            revenue_subscriptions_table.delete().where(revenue_subscriptions_table.c.id == subscription_id)
+        )
+        return
+    await database.execute(
+        revenue_subscriptions_table.update()
+        .where(revenue_subscriptions_table.c.id == subscription_id)
+        .values(datedeleted=to_utc_naive(utc_now()), updatedby="system", dateupdated=to_utc_naive(utc_now()))
+    )
 
 
 @router.post(

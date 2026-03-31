@@ -272,6 +272,16 @@ async def login(payload: UserLogin) -> LoginResponse:
             detail="User is not verified.",
         )
 
+    now = to_utc_naive(utc_now())
+    await database.execute(
+        users_table.update()
+        .where(users_table.c.id == user["id"])
+        .values(last_auth_at=now, dateupdated=now, updatedby=user["email"])
+    )
+    refreshed_user = await database.fetch_one(users_table.select().where(users_table.c.id == user["id"]))
+    if refreshed_user:
+        user = refreshed_user
+
     access = create_access_token(user["id"])
     refresh = create_refresh_token(user["id"])
     user_read = _user_row_to_read(dict(user))
@@ -305,6 +315,13 @@ async def refresh_token(payload: TokenRefreshRequest) -> Token:
     user = await database.fetch_one(query)
     if not user:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="User not found.")
+
+    now = to_utc_naive(utc_now())
+    await database.execute(
+        users_table.update()
+        .where(users_table.c.id == user_id)
+        .values(last_auth_at=now, dateupdated=now, updatedby=user["email"])
+    )
 
     access = create_access_token(user_id)
     # Optionally rotate refresh token

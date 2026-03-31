@@ -77,6 +77,7 @@ users_table = sa.Table(
     # Password reset TFA
     sa.Column("reset_code_hash", sa.String, nullable=True),
     sa.Column("reset_expires_at", sa.DateTime, nullable=True),
+    sa.Column("last_auth_at", sa.DateTime, nullable=True),
     # Audit fields
     sa.Column("datecreated", sa.DateTime, nullable=False, default=dt.datetime.utcnow),
     sa.Column("createdby", sa.String, nullable=True),

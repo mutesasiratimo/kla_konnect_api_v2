@@ -148,7 +148,9 @@ revenue_subscriptions_table = sa.Table(
     sa.Column("id", sa.String, primary_key=True, default=lambda: str(uuid.uuid4())),
     sa.Column("category_id", sa.String, sa.ForeignKey("revenue_categories.id"), nullable=False),
     sa.Column("revenue_stream_id", sa.String, sa.ForeignKey("revenue_streams.id"), nullable=True),
+    sa.Column("package_id", sa.String, sa.ForeignKey("subscription_packages.id"), nullable=True),
     sa.Column("amount", sa.Float, nullable=False),
+    sa.Column("amount_paid", sa.Float, nullable=False, server_default=sa.text("0")),
     sa.Column("currency", sa.String, nullable=True),
     sa.Column("frequency", sa.String, nullable=False),  # e.g. DAILY, WEEKLY, MONTHLY
     sa.Column("frequency_days", sa.Integer, nullable=True),
@@ -335,7 +337,9 @@ class RevenueStreamRead(RevenueStreamBase):
 class RevenueSubscriptionBase(BaseModel):
     category_id: str
     revenue_stream_id: Optional[str] = None
+    package_id: Optional[str] = None
     amount: float
+    amount_paid: float = 0
     currency: Optional[str] = None
     frequency: str = Field(..., description="E.g. DAILY, WEEKLY, MONTHLY")
     frequency_days: Optional[int] = None
@@ -353,6 +357,20 @@ class RevenueSubscriptionRead(RevenueSubscriptionBase):
 
     class Config:
         from_attributes = True
+
+
+class RevenueSubscriptionUpdate(BaseModel):
+    category_id: Optional[str] = None
+    revenue_stream_id: Optional[str] = None
+    package_id: Optional[str] = None
+    amount: Optional[float] = None
+    amount_paid: Optional[float] = None
+    currency: Optional[str] = None
+    frequency: Optional[str] = None
+    frequency_days: Optional[int] = None
+    start_date: Optional[dt.datetime] = None
+    end_date: Optional[dt.datetime] = None
+    is_active: Optional[bool] = None
 
 
 class RevenueStreamOperatorBase(BaseModel):
