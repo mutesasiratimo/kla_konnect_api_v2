@@ -1,8 +1,11 @@
+import datetime as dt
 import json
-from typing import List
+import uuid
+from typing import List, Optional
 
 import sqlalchemy as sa
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException, Query, status
+from pydantic import BaseModel, Field
 
 from app.db.database import database
 from app.models.user import RoleRead, roles_table
@@ -150,6 +153,71 @@ PERMISSIONS: List[str] = [
 ]
 
 
+class RoleWithPermissionsRead(RoleRead):
+    permissions: List[str] = Field(default_factory=list)
+
+
+class RoleCreateRequest(BaseModel):
+    id: Optional[str] = None
+    name: str
+    description: Optional[str] = None
+    permissions: List[str] = Field(default_factory=list)
+    is_system: bool = False
+    createdby: Optional[str] = None
+
+
+class RoleUpdateRequest(BaseModel):
+    name: Optional[str] = None
+    description: Optional[str] = None
+    permissions: Optional[List[str]] = None
+    updatedby: Optional[str] = None
+
+
+class RolePermissionsUpdateRequest(BaseModel):
+    permissions: List[str] = Field(default_factory=list)
+    updatedby: Optional[str] = None
+
+
+def _normalize_permissions(perms: List[str]) -> List[str]:
+    # "all" supersedes specific permissions.
+    cleaned = [str(p).strip() for p in perms if str(p).strip()]
+    if any(p == "all" for p in cleaned):
+        return ["all"]
+    allowed = set(PERMISSIONS)
+    invalid = [p for p in cleaned if p not in allowed]
+    if invalid:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Unknown permissions: {', '.join(invalid)}",
+        )
+    # Preserve order and de-duplicate.
+    out: List[str] = []
+    seen: set[str] = set()
+    for p in cleaned:
+        if p not in seen:
+            seen.add(p)
+            out.append(p)
+    return out
+
+
+def _role_row_to_read(row: dict) -> RoleWithPermissionsRead:
+    d = dict(row)
+    perms = d.get("permissions")
+    if isinstance(perms, str):
+        try:
+            parsed = json.loads(perms)
+            perms = parsed if isinstance(parsed, list) else []
+        except Exception:
+            perms = []
+    return RoleWithPermissionsRead(
+        id=d["id"],
+        name=d["name"],
+        description=d.get("description"),
+        is_system=bool(d.get("is_system")),
+        permissions=list(perms or []),
+    )
+
+
 @router.get("", response_model=list[RoleRead])
 async def list_roles() -> list[RoleRead]:
     """Return roles from DB."""
@@ -168,6 +236,90 @@ async def list_roles() -> list[RoleRead]:
             )
         )
     return items
+
+
+@router.get("/with-permissions", response_model=list[RoleWithPermissionsRead])
+async def list_roles_with_permissions() -> list[RoleWithPermissionsRead]:
+    rows = await database.fetch_all(
+        roles_table.select().where(roles_table.c.datedeleted.is_(None)).order_by(sa.asc(roles_table.c.name))
+    )
+    return [_role_row_to_read(dict(r)) for r in rows]
+
+
+@router.get("/{role_id}", response_model=RoleWithPermissionsRead)
+async def get_role(role_id: str) -> RoleWithPermissionsRead:
+    row = await database.fetch_one(
+        roles_table.select().where(sa.and_(roles_table.c.id == role_id, roles_table.c.datedeleted.is_(None)))
+    )
+    if not row:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Role not found.")
+    return _role_row_to_read(dict(row))
+
+
+@router.post("", response_model=RoleWithPermissionsRead, status_code=status.HTTP_201_CREATED)
+async def create_role(payload: RoleCreateRequest) -> RoleWithPermissionsRead:
+    perms = _normalize_permissions(payload.permissions)
+    role_id = payload.id or str(uuid.uuid4())
+    now = dt.datetime.utcnow()
+    existing = await database.fetch_one(roles_table.select().where(roles_table.c.id == role_id))
+    if existing:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Role id already exists.")
+    by_name = await database.fetch_one(
+        roles_table.select().where(sa.and_(roles_table.c.name == payload.name, roles_table.c.datedeleted.is_(None)))
+    )
+    if by_name:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Role name already exists.")
+    await database.execute(
+        roles_table.insert().values(
+            id=role_id,
+            name=payload.name,
+            description=payload.description,
+            permissions=perms,
+            is_system=payload.is_system,
+            datecreated=now,
+            createdby=payload.createdby,
+            dateupdated=now,
+            updatedby=payload.createdby,
+        )
+    )
+    row = await database.fetch_one(roles_table.select().where(roles_table.c.id == role_id))
+    return _role_row_to_read(dict(row))
+
+
+@router.patch("/{role_id}", response_model=RoleWithPermissionsRead)
+async def update_role(role_id: str, payload: RoleUpdateRequest) -> RoleWithPermissionsRead:
+    row = await database.fetch_one(
+        roles_table.select().where(sa.and_(roles_table.c.id == role_id, roles_table.c.datedeleted.is_(None)))
+    )
+    if not row:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Role not found.")
+    updates = payload.model_dump(exclude_unset=True)
+    if "permissions" in updates and updates["permissions"] is not None:
+        updates["permissions"] = _normalize_permissions(updates["permissions"])
+    if not updates:
+        return _role_row_to_read(dict(row))
+    updates["dateupdated"] = dt.datetime.utcnow()
+    await database.execute(roles_table.update().where(roles_table.c.id == role_id).values(**updates))
+    updated = await database.fetch_one(roles_table.select().where(roles_table.c.id == role_id))
+    return _role_row_to_read(dict(updated))
+
+
+@router.put("/{role_id}/permissions", response_model=RoleWithPermissionsRead)
+async def set_role_permissions(role_id: str, payload: RolePermissionsUpdateRequest) -> RoleWithPermissionsRead:
+    row = await database.fetch_one(
+        roles_table.select().where(sa.and_(roles_table.c.id == role_id, roles_table.c.datedeleted.is_(None)))
+    )
+    if not row:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Role not found.")
+    perms = _normalize_permissions(payload.permissions)
+    now = dt.datetime.utcnow()
+    await database.execute(
+        roles_table.update()
+        .where(roles_table.c.id == role_id)
+        .values(permissions=perms, dateupdated=now, updatedby=payload.updatedby)
+    )
+    updated = await database.fetch_one(roles_table.select().where(roles_table.c.id == role_id))
+    return _role_row_to_read(dict(updated))
 
 
 @router.get("/permissions", response_model=list[str])
@@ -194,4 +346,33 @@ async def get_role_permissions(role_id: str) -> list[str]:
         except Exception:
             return []
     return list(perms or [])
+
+
+@router.delete("/{role_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_role(
+    role_id: str,
+    hard: bool = Query(False),
+    force_system: bool = Query(False, description="Required to delete protected system roles"),
+) -> None:
+    row = await database.fetch_one(
+        roles_table.select().where(sa.and_(roles_table.c.id == role_id, roles_table.c.datedeleted.is_(None)))
+    )
+    if not row:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Role not found.")
+    d = dict(row)
+    is_protected = d["id"] in {"citizen", "superadmin"}
+    if is_protected and not (hard and force_system):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Protected system role. Use hard=true and force_system=true to delete.",
+        )
+    if hard:
+        await database.execute(roles_table.delete().where(roles_table.c.id == role_id))
+        return
+    now = dt.datetime.utcnow()
+    await database.execute(
+        roles_table.update()
+        .where(roles_table.c.id == role_id)
+        .values(datedeleted=now, dateupdated=now)
+    )
 
