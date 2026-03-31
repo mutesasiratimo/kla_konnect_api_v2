@@ -8,6 +8,7 @@ from fastapi_pagination import Page, LimitOffsetPage, Params, paginate
 
 from app.db.database import database, metadata, engine
 from app.models.location import LocationCreate, LocationRead, locations_table
+from app.models.pagination import PaginatedResponse, build_paginated_response
 
 
 metadata.create_all(bind=engine)
@@ -129,6 +130,42 @@ async def get_all_locations(params: Params = Depends()) -> Page[LocationRead]:
     )
     rows = await database.fetch_all(query)
     return paginate(rows)
+
+
+@router.get("/paginated", response_model=PaginatedResponse[LocationRead])
+async def get_locations_paginated(
+    page: int = Query(1, ge=1),
+    size: int = Query(20, ge=1, le=200),
+    status_filter: str | None = Query(None, alias="status"),
+) -> PaginatedResponse[LocationRead]:
+    conditions = [locations_table.c.datedeleted.is_(None)]
+    if status_filter is not None:
+        conditions.append(locations_table.c.status == status_filter)
+    where_clause = sa.and_(*conditions)
+    total_row = await database.fetch_one(
+        sa.select(sa.func.count()).select_from(locations_table).where(where_clause)
+    )
+    total = int(total_row[0]) if total_row and total_row[0] is not None else 0
+    offset = (page - 1) * size
+    rows = await database.fetch_all(
+        locations_table.select()
+        .where(where_clause)
+        .order_by(sa.asc(locations_table.c.district))
+        .limit(size)
+        .offset(offset)
+    )
+    items = [
+        LocationRead(
+            id=row["id"],
+            district=row["district"],
+            county=row["county"],
+            subcounty=row["subcounty"],
+            parish=row["parish"],
+            village=row["village"],
+        )
+        for row in rows
+    ]
+    return build_paginated_response(items=items, total=total, page=page, size=size)
 
 
 def _escape_like(value: str) -> str:

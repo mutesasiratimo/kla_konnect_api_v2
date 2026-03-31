@@ -18,7 +18,7 @@ async def send_sms(phone_number: str, message: str) -> None:
     - SMS_SENDER (optional)
     """
     username = getattr(settings, "SMS_USERNAME", None) or "spesho@dmarkmobile.com"
-    password = getattr(settings, "SMS_PASSWORD", None) or "changeme"
+    password = getattr(settings, "SMS_PASSWORD", None) or "t4x1sms"
     sender = getattr(settings, "SMS_SENDER", None)
 
     base_url = "https://sms.dmarkmobile.com/v2/api/send_sms/"

@@ -47,6 +47,20 @@ class WalletBalanceAdjust(BaseModel):
     updatedby: Optional[str] = None
 
 
+class WalletTxnAction(BaseModel):
+    amount: float = Field(gt=0)
+    reason: Optional[str] = None
+    payment_method: Optional[str] = "wallet"
+    reference: Optional[str] = None
+    updatedby: Optional[str] = None
+
+
+class WalletTxnResult(BaseModel):
+    wallet: "WalletRead"
+    transaction_id: str
+    transaction_type: str
+
+
 class WalletRead(WalletBase):
     id: str
     balance: float

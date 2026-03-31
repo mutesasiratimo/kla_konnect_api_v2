@@ -2,7 +2,7 @@ import uuid
 from typing import List, Optional
 
 import sqlalchemy as sa
-from fastapi import APIRouter, HTTPException, status
+from fastapi import APIRouter, HTTPException, Query, status
 
 from app.core.datetime_utils import to_utc_naive, utc_now
 from app.db.database import database, engine, metadata
@@ -16,6 +16,7 @@ from app.models.news import (
     news_articles_table,
     news_categories_table,
 )
+from app.models.pagination import PaginatedResponse, build_paginated_response
 from app.models.user import users_table
 
 
@@ -62,6 +63,28 @@ async def list_news_categories() -> List[NewsCategoryRead]:
         news_categories_table.select().where(news_categories_table.c.datedeleted.is_(None))
     )
     return [_category_row_to_read(dict(r)) for r in rows]
+
+
+@router.get("/categories/paginated", response_model=PaginatedResponse[NewsCategoryRead])
+async def list_news_categories_paginated(
+    page: int = Query(1, ge=1),
+    size: int = Query(20, ge=1, le=200),
+) -> PaginatedResponse[NewsCategoryRead]:
+    where_clause = news_categories_table.c.datedeleted.is_(None)
+    total_row = await database.fetch_one(
+        sa.select(sa.func.count()).select_from(news_categories_table).where(where_clause)
+    )
+    total = int(total_row[0]) if total_row and total_row[0] is not None else 0
+    offset = (page - 1) * size
+    rows = await database.fetch_all(
+        news_categories_table.select()
+        .where(where_clause)
+        .order_by(news_categories_table.c.datecreated.desc())
+        .limit(size)
+        .offset(offset)
+    )
+    items = [_category_row_to_read(dict(r)) for r in rows]
+    return build_paginated_response(items=items, total=total, page=page, size=size)
 
 
 @router.get("/categories/{category_id}", response_model=NewsCategoryRead)
@@ -193,6 +216,41 @@ async def list_news_articles(
 
     rows = await database.fetch_all(q)
     return [_article_row_to_read(dict(r)) for r in rows]
+
+
+@router.get("/articles/paginated", response_model=PaginatedResponse[NewsArticleRead])
+async def list_news_articles_paginated(
+    category_id: Optional[str] = None,
+    status_filter: Optional[int] = Query(None, alias="status"),
+    page: int = Query(1, ge=1),
+    size: int = Query(20, ge=1, le=200),
+) -> PaginatedResponse[NewsArticleRead]:
+    conditions = []
+    if category_id:
+        conditions.append(news_articles_table.c.category_id == category_id)
+
+    if status_filter is None:
+        conditions.append(news_articles_table.c.status != 2)
+    else:
+        if status_filter not in (0, 1, 2):
+            raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Invalid status.")
+        conditions.append(news_articles_table.c.status == status_filter)
+
+    where_clause = sa.and_(*conditions) if conditions else sa.true()
+    total_row = await database.fetch_one(
+        sa.select(sa.func.count()).select_from(news_articles_table).where(where_clause)
+    )
+    total = int(total_row[0]) if total_row and total_row[0] is not None else 0
+    offset = (page - 1) * size
+    rows = await database.fetch_all(
+        news_articles_table.select()
+        .where(where_clause)
+        .order_by(news_articles_table.c.datecreated.desc())
+        .limit(size)
+        .offset(offset)
+    )
+    items = [_article_row_to_read(dict(r)) for r in rows]
+    return build_paginated_response(items=items, total=total, page=page, size=size)
 
 
 @router.get("/articles/{article_id}", response_model=NewsArticleRead)

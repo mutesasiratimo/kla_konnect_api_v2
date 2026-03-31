@@ -242,6 +242,32 @@ async def list_subcategories(category_id: str | None = None) -> List[RevenueSubc
     return [_subcategory_row_to_read(row) for row in rows]
 
 
+@router.get("/subcategories/paginated", response_model=PaginatedResponse[RevenueSubcategoryRead])
+async def list_subcategories_paginated(
+    category_id: str | None = Query(None),
+    page: int = Query(1, ge=1),
+    size: int = Query(20, ge=1, le=200),
+) -> PaginatedResponse[RevenueSubcategoryRead]:
+    conditions = [revenue_subcategories_table.c.datedeleted.is_(None)]
+    if category_id:
+        conditions.append(revenue_subcategories_table.c.category_id == category_id)
+    where_clause = sa.and_(*conditions)
+    total_row = await database.fetch_one(
+        sa.select(sa.func.count()).select_from(revenue_subcategories_table).where(where_clause)
+    )
+    total = int(total_row[0]) if total_row and total_row[0] is not None else 0
+    offset = (page - 1) * size
+    rows = await database.fetch_all(
+        revenue_subcategories_table.select()
+        .where(where_clause)
+        .order_by(revenue_subcategories_table.c.datecreated.desc())
+        .limit(size)
+        .offset(offset)
+    )
+    items = [_subcategory_row_to_read(row) for row in rows]
+    return build_paginated_response(items=items, total=total, page=page, size=size)
+
+
 @router.get("/subcategories/categoryid/{category_id}", response_model=List[RevenueSubcategoryRead])
 async def list_subcategories_by_category(category_id: str) -> List[RevenueSubcategoryRead]:
     """List all subcategories for a given category (non-deleted)."""

@@ -14,6 +14,7 @@ from app.models.transaction import (
 )
 from app.models.user import users_table
 from app.models.wallet import wallets_table
+from app.models.pagination import PaginatedResponse, build_paginated_response
 
 
 metadata.create_all(bind=engine)
@@ -124,6 +125,41 @@ async def list_transactions(
         q = q.where(transactions_table.c.status == status_filter)
     rows = await database.fetch_all(q.order_by(transactions_table.c.datecreated.desc()))
     return [_tx_row_to_read(dict(r)) for r in rows]
+
+
+@router.get("/paginated", response_model=PaginatedResponse[TransactionRead])
+async def list_transactions_paginated(
+    user_id: str | None = Query(None),
+    wallet_id: str | None = Query(None),
+    trip_id: str | None = Query(None),
+    status_filter: str | None = Query(None, alias="status"),
+    page: int = Query(1, ge=1),
+    size: int = Query(20, ge=1, le=200),
+) -> PaginatedResponse[TransactionRead]:
+    conditions = [transactions_table.c.datedeleted.is_(None)]
+    if user_id:
+        conditions.append(transactions_table.c.user_id == user_id)
+    if wallet_id:
+        conditions.append(transactions_table.c.wallet_id == wallet_id)
+    if trip_id:
+        conditions.append(transactions_table.c.trip_id == trip_id)
+    if status_filter:
+        conditions.append(transactions_table.c.status == status_filter)
+    where_clause = sa.and_(*conditions)
+    total_row = await database.fetch_one(
+        sa.select(sa.func.count()).select_from(transactions_table).where(where_clause)
+    )
+    total = int(total_row[0]) if total_row and total_row[0] is not None else 0
+    offset = (page - 1) * size
+    rows = await database.fetch_all(
+        transactions_table.select()
+        .where(where_clause)
+        .order_by(transactions_table.c.datecreated.desc())
+        .limit(size)
+        .offset(offset)
+    )
+    items = [_tx_row_to_read(dict(r)) for r in rows]
+    return build_paginated_response(items=items, total=total, page=page, size=size)
 
 
 @router.get("/{transaction_id}", response_model=TransactionRead)

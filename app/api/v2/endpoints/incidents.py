@@ -204,14 +204,22 @@ async def list_incident_categories(
 async def list_incident_categories_paginated(
     page: int = Query(1, ge=1),
     size: int = Query(20, ge=1, le=200),
+    status_filter: Optional[str] = Query(None, alias="status"),
     viewer: Optional[str] = Depends(get_current_user_id_optional),
 ) -> PaginatedResponse[IncidentCategoryRead]:
     _require_incident_read_auth(viewer)
-    total_row = await database.fetch_one(select(func.count()).select_from(incident_categories_table))
+    conditions = []
+    if status_filter is not None:
+        conditions.append(incident_categories_table.c.status == status_filter)
+    where_clause = sa.and_(*conditions) if conditions else sa.true()
+    total_row = await database.fetch_one(
+        select(func.count()).select_from(incident_categories_table).where(where_clause)
+    )
     total = int(total_row[0]) if total_row and total_row[0] is not None else 0
     offset = (page - 1) * size
     rows = await database.fetch_all(
         incident_categories_table.select()
+        .where(where_clause)
         .order_by(desc(incident_categories_table.c.datecreated))
         .limit(size)
         .offset(offset)

@@ -11,9 +11,13 @@ from app.models.wallet import (
     WalletBalanceAdjust,
     WalletCreate,
     WalletRead,
+    WalletTxnAction,
+    WalletTxnResult,
     WalletUpdate,
     wallets_table,
 )
+from app.models.transaction import transactions_table
+from app.models.pagination import PaginatedResponse, build_paginated_response
 
 
 metadata.create_all(bind=engine)
@@ -92,6 +96,35 @@ async def list_wallets(user_id: str | None = Query(None)) -> List[WalletRead]:
     return [_wallet_row_to_read(dict(r)) for r in rows]
 
 
+@router.get("/paginated", response_model=PaginatedResponse[WalletRead])
+async def list_wallets_paginated(
+    user_id: str | None = Query(None),
+    status_filter: str | None = Query(None, alias="status"),
+    page: int = Query(1, ge=1),
+    size: int = Query(20, ge=1, le=200),
+) -> PaginatedResponse[WalletRead]:
+    conditions = [wallets_table.c.datedeleted.is_(None)]
+    if user_id:
+        conditions.append(wallets_table.c.user_id == user_id)
+    if status_filter is not None:
+        conditions.append(wallets_table.c.status == status_filter)
+    where_clause = sa.and_(*conditions)
+    total_row = await database.fetch_one(
+        sa.select(sa.func.count()).select_from(wallets_table).where(where_clause)
+    )
+    total = int(total_row[0]) if total_row and total_row[0] is not None else 0
+    offset = (page - 1) * size
+    rows = await database.fetch_all(
+        wallets_table.select()
+        .where(where_clause)
+        .order_by(wallets_table.c.datecreated.desc())
+        .limit(size)
+        .offset(offset)
+    )
+    items = [_wallet_row_to_read(dict(r)) for r in rows]
+    return build_paginated_response(items=items, total=total, page=page, size=size)
+
+
 @router.get("/{wallet_id}", response_model=WalletRead)
 async def get_wallet(wallet_id: str) -> WalletRead:
     return _wallet_row_to_read(await _get_wallet_or_404(wallet_id))
@@ -122,6 +155,96 @@ async def adjust_wallet_balance(wallet_id: str, payload: WalletBalanceAdjust) ->
     )
     updated = await database.fetch_one(wallets_table.select().where(wallets_table.c.id == wallet_id))
     return _wallet_row_to_read(dict(updated))
+
+
+@router.post("/{wallet_id}/topup", response_model=WalletTxnResult, status_code=status.HTTP_201_CREATED)
+async def topup_wallet(wallet_id: str, payload: WalletTxnAction) -> WalletTxnResult:
+    row = await _get_wallet_or_404(wallet_id)
+    now = dt.datetime.utcnow()
+    amount = float(payload.amount)
+    current = float(row.get("balance") or 0)
+    new_balance = current + amount
+    tx_id = str(uuid.uuid4())
+    ref = payload.reference or f"WAL-TOPUP-{uuid.uuid4().hex[:12].upper()}"
+
+    async with database.transaction():
+        await database.execute(
+            wallets_table.update()
+            .where(wallets_table.c.id == wallet_id)
+            .values(balance=new_balance, dateupdated=now, updatedby=payload.updatedby)
+        )
+        await database.execute(
+            transactions_table.insert().values(
+                id=tx_id,
+                wallet_id=wallet_id,
+                user_id=row["user_id"],
+                trip_id=None,
+                type="credit",
+                amount=amount,
+                currency=row.get("currency") or "UGX",
+                payment_method=payload.payment_method or "wallet",
+                status="completed",
+                reference=ref,
+                description=payload.reason or "Wallet top-up",
+                datecreated=now,
+                createdby=payload.updatedby,
+                dateupdated=now,
+                updatedby=payload.updatedby,
+            )
+        )
+
+    updated = await database.fetch_one(wallets_table.select().where(wallets_table.c.id == wallet_id))
+    return WalletTxnResult(
+        wallet=_wallet_row_to_read(dict(updated)),
+        transaction_id=tx_id,
+        transaction_type="credit",
+    )
+
+
+@router.post("/{wallet_id}/deduct", response_model=WalletTxnResult, status_code=status.HTTP_201_CREATED)
+async def deduct_wallet(wallet_id: str, payload: WalletTxnAction) -> WalletTxnResult:
+    row = await _get_wallet_or_404(wallet_id)
+    now = dt.datetime.utcnow()
+    amount = float(payload.amount)
+    current = float(row.get("balance") or 0)
+    if current < amount:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Insufficient wallet balance.")
+    new_balance = current - amount
+    tx_id = str(uuid.uuid4())
+    ref = payload.reference or f"WAL-DEDUCT-{uuid.uuid4().hex[:12].upper()}"
+
+    async with database.transaction():
+        await database.execute(
+            wallets_table.update()
+            .where(wallets_table.c.id == wallet_id)
+            .values(balance=new_balance, dateupdated=now, updatedby=payload.updatedby)
+        )
+        await database.execute(
+            transactions_table.insert().values(
+                id=tx_id,
+                wallet_id=wallet_id,
+                user_id=row["user_id"],
+                trip_id=None,
+                type="debit",
+                amount=amount,
+                currency=row.get("currency") or "UGX",
+                payment_method=payload.payment_method or "wallet",
+                status="completed",
+                reference=ref,
+                description=payload.reason or "Wallet deduction",
+                datecreated=now,
+                createdby=payload.updatedby,
+                dateupdated=now,
+                updatedby=payload.updatedby,
+            )
+        )
+
+    updated = await database.fetch_one(wallets_table.select().where(wallets_table.c.id == wallet_id))
+    return WalletTxnResult(
+        wallet=_wallet_row_to_read(dict(updated)),
+        transaction_id=tx_id,
+        transaction_type="debit",
+    )
 
 
 @router.delete("/{wallet_id}", status_code=status.HTTP_204_NO_CONTENT)

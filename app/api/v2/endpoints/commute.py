@@ -20,6 +20,7 @@ from app.models.commute import (
     trip_seats_table,
     trips_table,
 )
+from app.models.pagination import PaginatedResponse, build_paginated_response
 
 # Import revenue_subcategories table to validate can_hail
 from app.models.revenue import revenue_subcategories_table
@@ -210,6 +211,48 @@ async def list_trips(
     )
     rows = await database.fetch_all(query)
     return [TripRead(**dict(r)) for r in rows]
+
+
+@router.get("/paginated", response_model=PaginatedResponse[TripRead])
+async def list_trips_paginated(
+    user_id: Optional[str] = Query(None),
+    operator_id: Optional[str] = Query(None),
+    stream_id: Optional[str] = Query(None),
+    status_filter: Optional[str] = Query(None, alias="status"),
+    from_date: Optional[dt.datetime] = Query(None),
+    to_date: Optional[dt.datetime] = Query(None),
+    page: int = Query(1, ge=1),
+    size: int = Query(20, ge=1, le=200),
+) -> PaginatedResponse[TripRead]:
+    conditions = [trips_table.c.datedeleted.is_(None)]
+    if user_id:
+        conditions.append(trips_table.c.user_id == user_id)
+    if operator_id:
+        conditions.append(trips_table.c.operator_id == operator_id)
+    if stream_id:
+        conditions.append(trips_table.c.stream_id == stream_id)
+    if status_filter:
+        conditions.append(trips_table.c.status == status_filter)
+    if from_date:
+        conditions.append(trips_table.c.starttime >= to_utc_naive(to_utc_aware(from_date)))
+    if to_date:
+        conditions.append(trips_table.c.starttime <= to_utc_naive(to_utc_aware(to_date)))
+
+    where_clause = sa.and_(*conditions)
+    total_row = await database.fetch_one(
+        sa.select(sa.func.count()).select_from(trips_table).where(where_clause)
+    )
+    total = int(total_row[0]) if total_row and total_row[0] is not None else 0
+    offset = (page - 1) * size
+    rows = await database.fetch_all(
+        trips_table.select()
+        .where(where_clause)
+        .order_by(sa.asc(trips_table.c.starttime))
+        .limit(size)
+        .offset(offset)
+    )
+    items = [TripRead(**dict(r)) for r in rows]
+    return build_paginated_response(items=items, total=total, page=page, size=size)
 
 
 @router.get("/upcoming", response_model=List[TripRead])
