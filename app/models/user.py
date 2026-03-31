@@ -17,8 +17,23 @@ roles_table = sa.Table(
     sa.Column("id", sa.String, primary_key=True, default=lambda: str(uuid.uuid4())),
     sa.Column("name", sa.String, nullable=False, unique=True),
     sa.Column("description", sa.String, nullable=True),
+    sa.Column("permissions", sa.JSON, nullable=False, server_default=sa.text("'[]'")),
     sa.Column("is_system", sa.Boolean, nullable=False, server_default=sa.text("true")),
     # Audit fields
+    sa.Column("datecreated", sa.DateTime, nullable=False, default=dt.datetime.utcnow),
+    sa.Column("createdby", sa.String, nullable=True),
+    sa.Column("dateupdated", sa.DateTime, nullable=True),
+    sa.Column("updatedby", sa.String, nullable=True),
+    sa.Column("datedeleted", sa.DateTime, nullable=True),
+)
+
+
+user_roles_table = sa.Table(
+    "user_roles",
+    metadata,
+    sa.Column("id", sa.String, primary_key=True, default=lambda: str(uuid.uuid4())),
+    sa.Column("user_id", sa.String, sa.ForeignKey("users.id"), nullable=False, unique=True, index=True),
+    sa.Column("role_id", sa.String, sa.ForeignKey("roles.id"), nullable=False, index=True),
     sa.Column("datecreated", sa.DateTime, nullable=False, default=dt.datetime.utcnow),
     sa.Column("createdby", sa.String, nullable=True),
     sa.Column("dateupdated", sa.DateTime, nullable=True),
@@ -143,20 +158,20 @@ class Token(BaseModel):
 
 
 class LoginRoleInfo(BaseModel):
-    """Role info returned with login (from hard-coded role definitions)."""
+    """Role info returned with login (from DB roles table)."""
     id: str
     name: str
     description: Optional[str] = None
+    permissions: List[str] = Field(default_factory=list)
 
 
 class LoginResponse(BaseModel):
-    """Login response with tokens plus user, role, and permissions metadata."""
+    """Login response with tokens plus user and role metadata."""
     access_token: str
     refresh_token: str
     token_type: str = "bearer"
     user: "UserRead"
     role: Optional[LoginRoleInfo] = None
-    permissions: List[str] = Field(default_factory=list)
 
 
 class TokenRefreshRequest(BaseModel):
@@ -193,4 +208,9 @@ class RoleRead(RoleBase):
 
     class Config:
         from_attributes = True
+
+
+class UserRoleAssignRequest(BaseModel):
+    role_id: str
+    updatedby: Optional[str] = None
 

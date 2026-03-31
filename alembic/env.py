@@ -18,7 +18,7 @@ from app.core.config import get_settings
 from app.db.database import metadata
 
 # Import all models so their tables are attached to metadata
-from app.models import commute, incident, location, news, revenue, stage, transaction, travel_cards, user, wallet  # noqa: F401
+from app.models import commute, incident, location, news, revenue, route_chart, stage, transaction, travel_cards, user, wallet  # noqa: F401
 
 config = context.config
 if config.config_file_name is not None:

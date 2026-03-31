@@ -16,6 +16,7 @@ from app.api.v2.endpoints import (
     wallets,
     transactions,
     payment_integrations,
+    route_charts,
 )
 
 
@@ -52,6 +53,7 @@ api_router.include_router(commute_travel.router)
 # Wallets and transactions
 api_router.include_router(wallets.router)
 api_router.include_router(transactions.router)
+api_router.include_router(route_charts.router)
 
 # Payment integrations (Zabure Pay, etc.)
 api_router.include_router(payment_integrations.router)

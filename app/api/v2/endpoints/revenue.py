@@ -29,10 +29,9 @@ from app.models.revenue import (
     revenue_subscriptions_table,
     revenue_stream_operators_table,
 )
-from app.models.user import users_table, roles_table
+from app.models.user import users_table, roles_table, user_roles_table
 from app.models.wallet import wallets_table
 from app.models.pagination import PaginatedResponse, build_paginated_response
-from app.api.v2.endpoints.roles import ROLE_DEFINITIONS
 from app.services.notifications import notify_revenue_stream_onboard
 
 
@@ -498,23 +497,12 @@ async def _backfill_user_fields_from_onboarding(
 async def _create_user_from_onboarding(u: UserOnboardingInput, createdby: str) -> str:
     """Create a new user from onboarding payload; returns user id. Password defaults to empty (inactive until verified)."""
     now = utc_now()
-    role_id = u.role_id or "operator"
-    role_def = ROLE_DEFINITIONS.get(role_id) if role_id else None
-    if role_def:
-        role_row = await database.fetch_one(
-            roles_table.select().where(roles_table.c.id == role_id)
-        )
-        if not role_row:
-            await database.execute(
-                roles_table.insert().values(
-                    id=role_def["id"],
-                    name=role_def["name"],
-                    description=role_def.get("description"),
-                    is_system=True,
-                    datecreated=to_utc_naive(now),
-                    createdby="system",
-                )
-            )
+    role_id = u.role_id or "citizen"
+    role_row = await database.fetch_one(
+        roles_table.select().where(sa.and_(roles_table.c.id == role_id, roles_table.c.datedeleted.is_(None)))
+    )
+    if not role_row:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Unknown role_id for onboarding user.")
     user_id = str(uuid.uuid4())
     await database.execute(
         users_table.insert().values(
@@ -527,7 +515,7 @@ async def _create_user_from_onboarding(u: UserOnboardingInput, createdby: str) -
             id_type=u.id_type,
             id_number=u.id_number,
             hashed_password=hash_onboarding_password(u.password),
-            role_id=role_id if role_def else None,
+            role_id=role_id,
             is_active=False,
             is_verified=False,
             photo=u.photo,
@@ -541,6 +529,17 @@ async def _create_user_from_onboarding(u: UserOnboardingInput, createdby: str) -
             subcounty=u.subcounty,
             parish=u.parish,
             village=u.village,
+            datecreated=to_utc_naive(now),
+            createdby=createdby,
+            dateupdated=to_utc_naive(now),
+            updatedby=createdby,
+        )
+    )
+    await database.execute(
+        user_roles_table.insert().values(
+            id=str(uuid.uuid4()),
+            user_id=user_id,
+            role_id=role_id,
             datecreated=to_utc_naive(now),
             createdby=createdby,
             dateupdated=to_utc_naive(now),

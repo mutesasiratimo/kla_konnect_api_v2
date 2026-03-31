@@ -20,6 +20,7 @@ from app.core.datetime_utils import to_utc_aware, to_utc_naive, utc_now
 from app.db.database import database, metadata, engine
 from app.models.user import (
     roles_table,
+    user_roles_table,
     ForgotPasswordRequest,
     LoginRoleInfo,
     LoginResponse,
@@ -30,6 +31,7 @@ from app.models.user import (
     UserCreate,
     UserLogin,
     UserRead,
+    UserRoleAssignRequest,
     UserUpdate,
     users_table,
 )
@@ -41,7 +43,6 @@ from app.services.email import (
     send_welcome_email,
 )
 from app.services.sms import send_sms
-from app.api.v2.endpoints.roles import ROLE_DEFINITIONS
 
 
 metadata.create_all(bind=engine)
@@ -89,6 +90,44 @@ async def _ensure_wallet_for_user(user_id: str, createdby: str) -> None:
     )
 
 
+async def _resolve_role_with_permissions(role_id: str) -> tuple[dict, list[str]]:
+    row = await database.fetch_one(
+        roles_table.select().where(sa.and_(roles_table.c.id == role_id, roles_table.c.datedeleted.is_(None)))
+    )
+    if not row:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Unknown role_id.")
+    d = dict(row)
+    perms = d.get("permissions") or []
+    return d, list(perms)
+
+
+async def _get_user_role(user_id: str) -> tuple[LoginRoleInfo | None, list[str]]:
+    link = await database.fetch_one(
+        user_roles_table.select().where(
+            sa.and_(user_roles_table.c.user_id == user_id, user_roles_table.c.datedeleted.is_(None))
+        )
+    )
+    if not link:
+        user_row = await database.fetch_one(users_table.select().where(users_table.c.id == user_id))
+        if not user_row or not user_row["role_id"]:
+            return None, []
+        link = {"role_id": user_row["role_id"]}
+    role_row = await database.fetch_one(
+        roles_table.select().where(sa.and_(roles_table.c.id == link["role_id"], roles_table.c.datedeleted.is_(None)))
+    )
+    if not role_row:
+        return None, []
+    role = dict(role_row)
+    perms = list(role.get("permissions") or [])
+    role_info = LoginRoleInfo(
+        id=role["id"],
+        name=role["name"],
+        description=role.get("description"),
+        permissions=perms,
+    )
+    return role_info, perms
+
+
 @router.post("/register", response_model=UserRead, status_code=status.HTTP_201_CREATED)
 async def register_user(payload: UserCreate) -> UserRead:
     query = users_table.select().where(users_table.c.email == payload.email)
@@ -105,28 +144,8 @@ async def register_user(payload: UserCreate) -> UserRead:
     tfa_hash = _hash_code(tfa_code)
     expires_at = now + dt.timedelta(minutes=10)
 
-    # Ensure role exists in DB if a role_id is provided and known
-    if payload.role_id:
-        role_def = ROLE_DEFINITIONS.get(payload.role_id)
-        if not role_def:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Unknown role_id.",
-            )
-        existing_role = await database.fetch_one(
-            roles_table.select().where(roles_table.c.id == payload.role_id)
-        )
-        if not existing_role:
-            await database.execute(
-                roles_table.insert().values(
-                    id=role_def["id"],
-                    name=role_def["name"],
-                    description=role_def.get("description"),
-                    is_system=True,
-                    datecreated=to_utc_naive(now),
-                    createdby="system",
-                )
-            )
+    effective_role_id = payload.role_id or "citizen"
+    await _resolve_role_with_permissions(effective_role_id)
 
     # Pass naive UTC datetimes to avoid asyncpg naive/aware mix (PostgreSQL TIMESTAMP without TZ)
     insert = users_table.insert().values(
@@ -138,7 +157,7 @@ async def register_user(payload: UserCreate) -> UserRead:
         lastothernames=payload.lastothernames,
         id_type=payload.id_type,
         id_number=payload.id_number,
-        role_id=payload.role_id,
+        role_id=effective_role_id,
         hashed_password=get_password_hash(payload.password),
         is_active=False,
         is_verified=False,
@@ -161,6 +180,17 @@ async def register_user(payload: UserCreate) -> UserRead:
         updatedby=payload.email,
     )
     await database.execute(insert)
+    await database.execute(
+        user_roles_table.insert().values(
+            id=str(uuid.uuid4()),
+            user_id=user_id,
+            role_id=effective_role_id,
+            datecreated=to_utc_naive(now),
+            createdby=payload.email,
+            dateupdated=to_utc_naive(now),
+            updatedby=payload.email,
+        )
+    )
 
     await _ensure_wallet_for_user(user_id=user_id, createdby=payload.email)
 
@@ -211,24 +241,13 @@ async def verify_registration(payload: RegistrationVerifyRequest) -> LoginRespon
     refresh = create_refresh_token(user["id"])
     user_read = _user_row_to_read(dict(user))
 
-    role_info = None
-    permissions: List[str] = []
-    role_id = dict(user).get("role_id")
-    if role_id and ROLE_DEFINITIONS.get(role_id):
-        role_def = ROLE_DEFINITIONS[role_id]
-        role_info = LoginRoleInfo(
-            id=role_def["id"],
-            name=role_def["name"],
-            description=role_def.get("description"),
-        )
-        permissions = list(role_def.get("permissions") or [])
+    role_info, _permissions = await _get_user_role(user["id"])
 
     return LoginResponse(
         access_token=access,
         refresh_token=refresh,
         user=user_read,
         role=role_info,
-        permissions=permissions,
     )
 
 
@@ -257,24 +276,13 @@ async def login(payload: UserLogin) -> LoginResponse:
     refresh = create_refresh_token(user["id"])
     user_read = _user_row_to_read(dict(user))
 
-    role_info = None
-    permissions: List[str] = []
-    role_id = dict(user).get("role_id")
-    if role_id and ROLE_DEFINITIONS.get(role_id):
-        role_def = ROLE_DEFINITIONS[role_id]
-        role_info = LoginRoleInfo(
-            id=role_def["id"],
-            name=role_def["name"],
-            description=role_def.get("description"),
-        )
-        permissions = list(role_def.get("permissions") or [])
+    role_info, _permissions = await _get_user_role(user["id"])
 
     return LoginResponse(
         access_token=access,
         refresh_token=refresh,
         user=user_read,
         role=role_info,
-        permissions=permissions,
     )
 
 
@@ -448,6 +456,60 @@ async def update_user(user_id: str, payload: UserUpdate) -> UserRead:
     )
     updated = await database.fetch_one(users_table.select().where(users_table.c.id == user_id))
     return _user_row_to_read(dict(updated))
+
+
+@router.patch("/{user_id}/role", response_model=LoginRoleInfo)
+async def assign_user_role(user_id: str, payload: UserRoleAssignRequest) -> LoginRoleInfo:
+    user_row = await database.fetch_one(
+        users_table.select().where(
+            sa.and_(users_table.c.id == user_id, users_table.c.datedeleted.is_(None))
+        )
+    )
+    if not user_row:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found.")
+    role_row, permissions = await _resolve_role_with_permissions(payload.role_id)
+    now = to_utc_naive(utc_now())
+    actor = payload.updatedby or user_row["email"]
+
+    async with database.transaction():
+        await database.execute(
+            users_table.update()
+            .where(users_table.c.id == user_id)
+            .values(role_id=payload.role_id, dateupdated=now, updatedby=actor)
+        )
+        existing_link = await database.fetch_one(
+            user_roles_table.select().where(
+                sa.and_(
+                    user_roles_table.c.user_id == user_id,
+                    user_roles_table.c.datedeleted.is_(None),
+                )
+            )
+        )
+        if existing_link:
+            await database.execute(
+                user_roles_table.update()
+                .where(user_roles_table.c.id == existing_link["id"])
+                .values(role_id=payload.role_id, dateupdated=now, updatedby=actor)
+            )
+        else:
+            await database.execute(
+                user_roles_table.insert().values(
+                    id=str(uuid.uuid4()),
+                    user_id=user_id,
+                    role_id=payload.role_id,
+                    datecreated=now,
+                    createdby=actor,
+                    dateupdated=now,
+                    updatedby=actor,
+                )
+            )
+
+    return LoginRoleInfo(
+        id=role_row["id"],
+        name=role_row["name"],
+        description=role_row.get("description"),
+        permissions=permissions,
+    )
 
 
 @router.delete("/{user_id}", response_model=dict)
