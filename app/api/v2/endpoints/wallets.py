@@ -143,18 +143,54 @@ async def update_wallet(wallet_id: str, payload: WalletUpdate) -> WalletRead:
     return _wallet_row_to_read(dict(row))
 
 
-@router.post("/{wallet_id}/adjust", response_model=WalletRead)
-async def adjust_wallet_balance(wallet_id: str, payload: WalletBalanceAdjust) -> WalletRead:
+@router.post("/{wallet_id}/adjust", response_model=WalletTxnResult)
+async def adjust_wallet_balance(wallet_id: str, payload: WalletBalanceAdjust) -> WalletTxnResult:
     row = await _get_wallet_or_404(wallet_id)
+    if float(payload.amount) == 0:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Adjustment amount cannot be 0.")
+    signed_amount = float(payload.amount)
     current = float(row.get("balance") or 0)
-    new_balance = current + float(payload.amount)
-    await database.execute(
-        wallets_table.update()
-        .where(wallets_table.c.id == wallet_id)
-        .values(balance=new_balance, dateupdated=dt.datetime.utcnow(), updatedby=payload.updatedby)
-    )
+    new_balance = current + signed_amount
+    if new_balance < 0:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Insufficient wallet balance.")
+    now = dt.datetime.utcnow()
+    tx_id = str(uuid.uuid4())
+    tx_type = "credit" if signed_amount > 0 else "debit"
+    tx_amount = abs(signed_amount)
+    tx_ref = f"WAL-ADJ-{uuid.uuid4().hex[:12].upper()}"
+
+    async with database.transaction():
+        await database.execute(
+            wallets_table.update()
+            .where(wallets_table.c.id == wallet_id)
+            .values(balance=new_balance, dateupdated=now, updatedby=payload.updatedby)
+        )
+        await database.execute(
+            transactions_table.insert().values(
+                id=tx_id,
+                wallet_id=wallet_id,
+                user_id=row["user_id"],
+                trip_id=None,
+                type=tx_type,
+                amount=tx_amount,
+                currency=row.get("currency") or "UGX",
+                payment_method="wallet_adjust",
+                status="completed",
+                reference=tx_ref,
+                description=payload.reason or "Wallet balance adjustment",
+                datecreated=now,
+                createdby=payload.updatedby,
+                dateupdated=now,
+                updatedby=payload.updatedby,
+            )
+        )
+
     updated = await database.fetch_one(wallets_table.select().where(wallets_table.c.id == wallet_id))
-    return _wallet_row_to_read(dict(updated))
+    return WalletTxnResult(
+        wallet=_wallet_row_to_read(dict(updated)),
+        transaction_id=tx_id,
+        transaction_type=tx_type,
+    )
 
 
 @router.post("/{wallet_id}/topup", response_model=WalletTxnResult, status_code=status.HTTP_201_CREATED)
