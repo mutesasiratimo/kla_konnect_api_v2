@@ -34,11 +34,13 @@ def create_app() -> FastAPI:
     if isinstance(cors_origins, str):
         cors_origins = [o.strip() for o in cors_origins.split(",") if o.strip()]
     # Regex covers any localhost / 127.0.0.1 port (e.g. Vite 5173) even if env is mis-set.
+    # If wildcard is configured, disable credentials so browsers accept `*` CORS responses.
+    allow_all_origins = "*" in cors_origins
     app.add_middleware(
         CORSMiddleware,
         allow_origins=cors_origins,
-        allow_origin_regex=r"https?://(localhost|127\.0\.0\.1)(:\d+)?",
-        allow_credentials=True,
+        allow_origin_regex=None if allow_all_origins else r"https?://(localhost|127\.0\.0\.1)(:\d+)?",
+        allow_credentials=False if allow_all_origins else True,
         allow_methods=["*"],
         allow_headers=["*"],
     )
