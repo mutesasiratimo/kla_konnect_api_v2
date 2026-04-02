@@ -1,6 +1,9 @@
 # Start from Python 3.12 slim, as in the legacy DMMP API
 FROM python:3.12-slim
 
+# Service account JSON at repo root (commit it for a self-contained image). Override at build time if the filename differs.
+ARG FIREBASE_CREDENTIALS_FILE=kcca-ug-firebase-adminsdk-fbsvc-781b0af203.json
+
 ENV PYTHONDONTWRITEBYTECODE=1
 ENV PYTHONUNBUFFERED=1
 ENV DEBIAN_FRONTEND=noninteractive
@@ -25,8 +28,11 @@ RUN pip install --upgrade pip setuptools wheel
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-# Copy application code
+# Copy application code (includes Firebase JSON at repo root when present)
 COPY . .
+
+# Absolute path: works without .env (dockerignored). App resolves relative paths from /app when set in .env locally.
+ENV FCM_CREDENTIALS_PATH=/app/${FIREBASE_CREDENTIALS_FILE}
 
 EXPOSE 8040
 

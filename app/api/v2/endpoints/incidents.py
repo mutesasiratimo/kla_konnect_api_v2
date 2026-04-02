@@ -7,7 +7,7 @@ attachments table, workflow status enum, notifications on status change, decibel
 import datetime as dt
 import logging
 import uuid
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 import sqlalchemy as sa
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
@@ -19,6 +19,8 @@ from app.core.datetime_utils import to_utc_aware, to_utc_naive, utc_now
 from app.core.rate_limit import incident_register_limiter
 from app.db.database import database, engine, metadata
 from app.models.incident import (
+    IncidentAssignRequest,
+    IncidentAssignResponse,
     IncidentAttachmentCreate,
     IncidentAttachmentKind,
     IncidentAttachmentRead,
@@ -29,6 +31,8 @@ from app.models.incident import (
     IncidentCreate,
     IncidentDetailRead,
     IncidentRead,
+    IncidentReactionKind,
+    IncidentReactionSetPayload,
     IncidentSetStatusPayload,
     IncidentStatusPayload,
     IncidentUpdate,
@@ -38,11 +42,16 @@ from app.models.incident import (
     incident_attachments_table,
     incident_categories_table,
     incidents_table,
+    incident_reactions_table,
     workflow_status_from_value,
 )
 from app.models.pagination import PaginatedResponse, build_paginated_response
-from app.models.user import users_table
-from app.services.notifications import notify_incident_status_change
+from app.models.user import UserRead, roles_table, user_roles_table, users_table
+from app.services.notifications import (
+    notify_incident_assigned_to_users,
+    notify_incident_status_change,
+    send_fcm_v1_to_topic,
+)
 
 
 metadata.create_all(bind=engine)
@@ -115,6 +124,36 @@ def _attachment_row_to_read(row: dict) -> IncidentAttachmentRead:
     return IncidentAttachmentRead(**{k: d[k] for k in d.keys() if k in allowed})
 
 
+def _user_row_to_read(row: dict) -> UserRead:
+    allowed = set(UserRead.model_fields)
+    return UserRead(**{k: row[k] for k in row.keys() if k in allowed})
+
+
+async def _attach_reported_by_to_batch(items: list[Any]) -> None:
+    user_ids = {getattr(i, "createdby", None) for i in items}
+    user_ids = {uid for uid in user_ids if uid}
+    if not user_ids:
+        return
+
+    rows = await database.fetch_all(users_table.select().where(users_table.c.id.in_(list(user_ids))))
+    users_by_id = {str(r["id"]): _user_row_to_read(dict(r)) for r in rows}
+
+    for item in items:
+        uid = getattr(item, "createdby", None)
+        if uid:
+            setattr(item, "reported_by", users_by_id.get(str(uid)))
+
+
+async def _attach_reported_by_to_single(item: Any) -> None:
+    uid = getattr(item, "createdby", None)
+    if not uid:
+        return
+    row = await database.fetch_one(users_table.select().where(users_table.c.id == uid))
+    if not row:
+        return
+    setattr(item, "reported_by", _user_row_to_read(dict(row)))
+
+
 async def _get_category_or_404(category_id: str) -> dict:
     row = await database.fetch_one(incident_categories_table.select().where(incident_categories_table.c.id == category_id))
     if not row:
@@ -128,6 +167,42 @@ async def _assert_user_exists(user_id: str) -> None:
     )
     if not u:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Unknown user id.")
+
+
+async def _get_role_or_404(role_id: str) -> dict:
+    row = await database.fetch_one(
+        roles_table.select().where(sa.and_(roles_table.c.id == role_id, roles_table.c.datedeleted.is_(None)))
+    )
+    if not row:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Role not found.")
+    return dict(row)
+
+
+async def _user_ids_for_role(role_id: str) -> List[str]:
+    """Users linked via user_roles or legacy users.role_id (active rows only)."""
+    q1 = (
+        select(users_table.c.id)
+        .select_from(
+            users_table.join(user_roles_table, users_table.c.id == user_roles_table.c.user_id),
+        )
+        .where(
+            sa.and_(
+                user_roles_table.c.role_id == role_id,
+                user_roles_table.c.datedeleted.is_(None),
+                users_table.c.datedeleted.is_(None),
+            )
+        )
+    )
+    q2 = select(users_table.c.id).where(
+        sa.and_(
+            users_table.c.role_id == role_id,
+            users_table.c.datedeleted.is_(None),
+        )
+    )
+    rows1 = await database.fetch_all(q1)
+    rows2 = await database.fetch_all(q2)
+    ids = {dict(r)["id"] for r in rows1} | {dict(r)["id"] for r in rows2}
+    return list(ids)
 
 
 async def _assert_parent_chain_no_cycle(*, category_id: str, parent_id: Optional[str]) -> None:
@@ -382,6 +457,9 @@ async def list_incidents_with_category(
             incidents_table.c.addresslat,
             incidents_table.c.addresslong,
             incidents_table.c.upvotes,
+            incidents_table.c.likes_count,
+            incidents_table.c.dislikes_count,
+            incidents_table.c.views_count,
             incident_categories_table.c.name.label("category_name"),
             incident_categories_table.c.image.label("category_image"),
             incident_categories_table.c.description.label("category_description"),
@@ -398,6 +476,7 @@ async def list_incidents_with_category(
             incidents_table.c.cause,
             incidents_table.c.fulldisruption,
             incidents_table.c.decibels,
+            incidents_table.c.assigned_role_id,
         )
         .select_from(j)
         .where(_visible_incidents(now_naive))
@@ -406,7 +485,9 @@ async def list_incidents_with_category(
     if status_filter is not None:
         q = q.where(incidents_table.c.status == status_filter)
     rows = await database.fetch_all(q)
-    return [_with_category_row_to_read(dict(r)) for r in rows]
+    items = [_with_category_row_to_read(dict(r)) for r in rows]
+    await _attach_reported_by_to_batch(items)
+    return items
 
 
 @router.get("", response_model=List[IncidentRead])
@@ -420,7 +501,9 @@ async def list_incidents(
     if status_filter is not None:
         q = q.where(incidents_table.c.status == status_filter)
     rows = await database.fetch_all(q)
-    return [_incident_row_to_read(dict(r)) for r in rows]
+    items = [_incident_row_to_read(dict(r)) for r in rows]
+    await _attach_reported_by_to_batch(items)
+    return items
 
 
 @router.get("/paginated", response_model=PaginatedResponse[IncidentRead])
@@ -443,6 +526,7 @@ async def list_incidents_paginated(
         incidents_table.select().where(where_clause).order_by(desc(incidents_table.c.datecreated)).limit(size).offset(offset)
     )
     items = [_incident_row_to_read(dict(r)) for r in rows]
+    await _attach_reported_by_to_batch(items)
     return build_paginated_response(items=items, total=total, page=page, size=size)
 
 
@@ -461,7 +545,9 @@ async def list_city_alerts(
     if status_filter is not None:
         q = q.where(incidents_table.c.status == status_filter)
     rows = await database.fetch_all(q)
-    return [_incident_row_to_read(dict(r)) for r in rows]
+    items = [_incident_row_to_read(dict(r)) for r in rows]
+    await _attach_reported_by_to_batch(items)
+    return items
 
 
 @router.get("/city-alerts/paginated", response_model=PaginatedResponse[IncidentRead])
@@ -484,6 +570,7 @@ async def list_city_alerts_paginated(
         incidents_table.select().where(where_clause).order_by(desc(incidents_table.c.datecreated)).limit(size).offset(offset)
     )
     items = [_incident_row_to_read(dict(r)) for r in rows]
+    await _attach_reported_by_to_batch(items)
     return build_paginated_response(items=items, total=total, page=page, size=size)
 
 
@@ -501,7 +588,9 @@ async def list_incidents_by_user(
         .where(sa.and_(incidents_table.c.createdby == user_id, _visible_incidents(now_naive)))
         .order_by(desc(incidents_table.c.datecreated))
     )
-    return [_incident_row_to_read(dict(r)) for r in rows]
+    items = [_incident_row_to_read(dict(r)) for r in rows]
+    await _attach_reported_by_to_batch(items)
+    return items
 
 
 @router.get("/count")
@@ -534,7 +623,9 @@ async def _increment_upvotes(existing_id: str, updated_by: Optional[str]) -> Inc
         )
     )
     refreshed = await database.fetch_one(incidents_table.select().where(incidents_table.c.id == existing_id))
-    return _incident_row_to_read(dict(refreshed))
+    incident = _incident_row_to_read(dict(refreshed))
+    await _attach_reported_by_to_single(incident)
+    return incident
 
 
 @router.post("/register", response_model=IncidentRead, status_code=status.HTTP_201_CREATED)
@@ -564,7 +655,9 @@ async def register_incident(
             )
         )
         if existing and _row_is_valid_for_listing(dict(existing)):
-            return _incident_row_to_read(dict(existing))
+            incident = _incident_row_to_read(dict(existing))
+            await _attach_reported_by_to_single(incident)
+            return incident
 
     await _assert_user_exists(user_id)
     cat = await _get_category_or_404(incident.incident_category_id)
@@ -731,7 +824,36 @@ async def register_incident(
     row = await database.fetch_one(incidents_table.select().where(incidents_table.c.id == new_id))
     if not row:
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Incident not created.")
-    return _incident_row_to_read(dict(row))
+    incident = _incident_row_to_read(dict(row))
+    await _attach_reported_by_to_single(incident)
+
+    # Publish city alert to FCM topic when a city report is newly created/opened.
+    try:
+        if bool(incident.iscityreport) and str(status_val) == IncidentWorkflowStatus.open.value:
+            category_name = str(cat.get("name") or "City Alerts")
+            address_text = (incident.address or "").strip() or "Location not specified"
+            ok = await send_fcm_v1_to_topic(
+                "city-alerts",
+                title="",
+                body="",
+                data={
+                    "topic": "city-alerts",
+                    "type": "city-alert",
+                    "title": f"{category_name}: {incident.name}",
+                    "body": f"New incident at {address_text}",
+                    "deeplink": "klakonnect://incidents",
+                    "incident_id": incident.id,
+                    "category_name": category_name,
+                    "address": address_text,
+                },
+                include_notification=False,
+            )
+            if not ok:
+                logger.warning("FCM topic city-alerts publish failed (incident_id=%s)", incident.id)
+    except Exception as e:
+        logger.warning("FCM topic city-alerts publish error: %s", e)
+
+    return incident
 
 
 async def _fetch_incident_detail(incident_id: str) -> IncidentDetailRead:
@@ -744,7 +866,18 @@ async def _fetch_incident_detail(incident_id: str) -> IncidentDetailRead:
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Incident not found or no longer active (expired).",
         )
-    base = _incident_row_to_read(dict(row))
+
+    # Count views when the detail endpoint is hit.
+    await database.execute(
+        incidents_table.update()
+        .where(sa.and_(incidents_table.c.id == incident_id, _visible_incidents(now_naive)))
+        .values(views_count=incidents_table.c.views_count + 1)
+    )
+
+    row2 = await database.fetch_one(
+        incidents_table.select().where(sa.and_(incidents_table.c.id == incident_id, _visible_incidents(now_naive)))
+    )
+    base = _incident_row_to_read(dict(row2 or row))
     atts = await database.fetch_all(
         incident_attachments_table.select()
         .where(incident_attachments_table.c.incident_id == incident_id)
@@ -786,7 +919,9 @@ async def archive_incident(
     assert row
     d = dict(row)
     await _notify_if_terminal(str(prev["status"]), "0", d)
-    return _incident_row_to_read(d)
+    incident = _incident_row_to_read(d)
+    await _attach_reported_by_to_single(incident)
+    return incident
 
 
 @router.post("/restore", response_model=IncidentRead)
@@ -806,7 +941,36 @@ async def restore_incident(
     )
     row = await database.fetch_one(incidents_table.select().where(incidents_table.c.id == body.id))
     assert row
-    return _incident_row_to_read(dict(row))
+    # Publish city alert to FCM topic when it transitions into open/published state.
+    try:
+        prev_status = str(prev.get("status") or "")
+        if prev_status != IncidentWorkflowStatus.open.value and bool(row.get("iscityreport")):
+            cat = await _get_category_or_404(row["incident_category_id"])
+            category_name = str(cat.get("name") or "City Alerts")
+            address_text = (row.get("address") or "").strip() or "Location not specified"
+            ok = await send_fcm_v1_to_topic(
+                "city-alerts",
+                title="",
+                body="",
+                data={
+                    "topic": "city-alerts",
+                    "type": "city-alert",
+                    "title": f"{category_name}: {row.get('name') or 'City alert'}",
+                    "body": f"New incident at {address_text}",
+                    "deeplink": "klakonnect://incidents",
+                    "incident_id": str(row["id"]),
+                    "category_name": category_name,
+                    "address": address_text,
+                },
+                include_notification=False,
+            )
+            if not ok:
+                logger.warning("FCM topic city-alerts publish failed (incident_id=%s)", row["id"])
+    except Exception as e:
+        logger.warning("FCM topic city-alerts publish error: %s", e)
+    incident = _incident_row_to_read(dict(row))
+    await _attach_reported_by_to_single(incident)
+    return incident
 
 
 @router.post("/resolve", response_model=IncidentRead)
@@ -828,7 +992,9 @@ async def resolve_incident(
     assert row
     d = dict(row)
     await _notify_if_terminal(str(prev["status"]), "2", d)
-    return _incident_row_to_read(d)
+    incident = _incident_row_to_read(d)
+    await _attach_reported_by_to_single(incident)
+    return incident
 
 
 @router.post("/reject", response_model=IncidentRead)
@@ -850,7 +1016,9 @@ async def reject_incident(
     assert row
     d = dict(row)
     await _notify_if_terminal(str(prev["status"]), "3", d)
-    return _incident_row_to_read(d)
+    incident = _incident_row_to_read(d)
+    await _attach_reported_by_to_single(incident)
+    return incident
 
 
 @router.post("/state", response_model=IncidentRead)
@@ -873,7 +1041,36 @@ async def set_incident_state(
     assert row
     d = dict(row)
     await _notify_if_terminal(str(prev["status"]), nv, d)
-    return _incident_row_to_read(d)
+    # Publish city alert to FCM topic when city report transitions into open/published.
+    try:
+        prev_status = str(prev.get("status") or "")
+        if nv == IncidentWorkflowStatus.open.value and prev_status != IncidentWorkflowStatus.open.value and bool(d.get("iscityreport")):
+            cat = await _get_category_or_404(d["incident_category_id"])
+            category_name = str(cat.get("name") or "City Alerts")
+            address_text = (d.get("address") or "").strip() or "Location not specified"
+            ok = await send_fcm_v1_to_topic(
+                "city-alerts",
+                title="",
+                body="",
+                data={
+                    "topic": "city-alerts",
+                    "type": "city-alert",
+                    "title": f"{category_name}: {d.get('name') or 'City alert'}",
+                    "body": f"New incident at {address_text}",
+                    "deeplink": "klakonnect://incidents",
+                    "incident_id": str(d["id"]),
+                    "category_name": category_name,
+                    "address": address_text,
+                },
+                include_notification=False,
+            )
+            if not ok:
+                logger.warning("FCM topic city-alerts publish failed (incident_id=%s)", d["id"])
+    except Exception as e:
+        logger.warning("FCM topic city-alerts publish error: %s", e)
+    incident = _incident_row_to_read(d)
+    await _attach_reported_by_to_single(incident)
+    return incident
 
 
 @router.post("/{incident_id}/attachments", response_model=IncidentAttachmentRead, status_code=status.HTTP_201_CREATED)
@@ -948,13 +1145,151 @@ async def delete_incident_attachment(
     )
 
 
+@router.post("/{incident_id}/assign", response_model=IncidentAssignResponse)
+async def assign_incident_to_role(
+    incident_id: str,
+    body: IncidentAssignRequest,
+    user_id: str = Depends(get_current_user_id),
+) -> IncidentAssignResponse:
+    row = await database.fetch_one(
+        incidents_table.select().where(sa.and_(incidents_table.c.id == incident_id, _not_deleted()))
+    )
+    if not row:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Incident not found.")
+    await _get_role_or_404(body.role_id)
+    assignees = await _user_ids_for_role(body.role_id)
+    if not assignees:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="No users found for this role.",
+        )
+    now = utc_now()
+    await database.execute(
+        incidents_table.update()
+        .where(incidents_table.c.id == incident_id)
+        .values(
+            assigned_role_id=body.role_id,
+            dateupdated=to_utc_naive(now),
+            updatedby=user_id,
+        )
+    )
+    updated = await database.fetch_one(incidents_table.select().where(incidents_table.c.id == incident_id))
+    if not updated:
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Incident update failed.")
+    d = dict(updated)
+    cat = await _get_category_or_404(d["incident_category_id"])
+    category_name = str(cat.get("name") or "Unknown category")
+    await notify_incident_assigned_to_users(
+        user_ids=assignees,
+        category_name=category_name,
+        address=d.get("address"),
+        incident_id=incident_id,
+        incident_name=str(d.get("name") or "Incident"),
+    )
+    incident = _incident_row_to_read(d)
+    await _attach_reported_by_to_single(incident)
+    return IncidentAssignResponse(incident=incident, notified_users=len(assignees))
+
+
+@router.post("/{incident_id}/reaction", response_model=IncidentRead)
+async def set_incident_reaction(
+    incident_id: str,
+    payload: IncidentReactionSetPayload,
+    user_id: str = Depends(get_current_user_id),
+) -> IncidentRead:
+    """
+    Like or dislike an incident (or city alert).
+    One active reaction per user per incident; changing reaction updates counters.
+    """
+    row = await database.fetch_one(
+        incidents_table.select().where(sa.and_(incidents_table.c.id == incident_id, _not_deleted()))
+    )
+    if not row:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Incident not found.")
+
+    desired = str(payload.reaction.value)
+    now = utc_now()
+
+    existing = await database.fetch_one(
+        incident_reactions_table.select().where(
+            sa.and_(
+                incident_reactions_table.c.incident_id == incident_id,
+                incident_reactions_table.c.user_id == user_id,
+                incident_reactions_table.c.datedeleted.is_(None),
+            )
+        )
+    )
+
+    prev = str(existing["reaction"]) if existing else None
+    if prev == desired:
+        incident = _incident_row_to_read(dict(row))
+        await _attach_reported_by_to_single(incident)
+        return incident
+
+    delta_like = 0
+    delta_dislike = 0
+    if prev == IncidentReactionKind.like.value:
+        delta_like -= 1
+    elif prev == IncidentReactionKind.dislike.value:
+        delta_dislike -= 1
+
+    if desired == IncidentReactionKind.like.value:
+        delta_like += 1
+    elif desired == IncidentReactionKind.dislike.value:
+        delta_dislike += 1
+
+    if existing:
+        await database.execute(
+            incident_reactions_table.update()
+            .where(incident_reactions_table.c.id == existing["id"])
+            .values(
+                reaction=desired,
+                dateupdated=to_utc_naive(now),
+                updatedby=user_id,
+            )
+        )
+    else:
+        rid = str(uuid.uuid4())
+        await database.execute(
+            incident_reactions_table.insert().values(
+                id=rid,
+                incident_id=incident_id,
+                user_id=user_id,
+                reaction=desired,
+                datecreated=to_utc_naive(now),
+                createdby=user_id,
+            )
+        )
+
+    await database.execute(
+        incidents_table.update()
+        .where(incidents_table.c.id == incident_id)
+        .values(
+            likes_count=incidents_table.c.likes_count + delta_like,
+            dislikes_count=incidents_table.c.dislikes_count + delta_dislike,
+            dateupdated=to_utc_naive(now),
+            updatedby=user_id,
+        )
+    )
+
+    updated = await database.fetch_one(incidents_table.select().where(incidents_table.c.id == incident_id))
+    if not updated:
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Failed to update reaction.")
+
+    incident = _incident_row_to_read(dict(updated))
+    await _attach_reported_by_to_single(incident)
+    return incident
+
+
 @router.get("/{incident_id}", response_model=IncidentDetailRead)
 async def get_incident(
     incident_id: str,
     viewer: Optional[str] = Depends(get_current_user_id_optional),
 ) -> IncidentDetailRead:
     _require_incident_read_auth(viewer)
-    return await _fetch_incident_detail(incident_id)
+    detail = await _fetch_incident_detail(incident_id)
+    await _attach_reported_by_to_single(detail)
+    return detail
 
 
 @router.patch("/{incident_id}", response_model=IncidentRead)
@@ -970,7 +1305,9 @@ async def update_incident(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Incident not found.")
     updates = payload.model_dump(exclude_unset=True)
     if not updates:
-        return _incident_row_to_read(dict(row))
+        incident = _incident_row_to_read(dict(row))
+        await _attach_reported_by_to_single(incident)
+        return incident
     if "incident_category_id" in updates and updates["incident_category_id"]:
         ncat = await _get_category_or_404(updates["incident_category_id"])
         if "enddate" not in updates:
@@ -981,6 +1318,8 @@ async def update_incident(
                 )
             else:
                 updates["enddate"] = None
+    if "assigned_role_id" in updates and updates["assigned_role_id"]:
+        await _get_role_or_404(str(updates["assigned_role_id"]))
     now = utc_now()
     updates["dateupdated"] = to_utc_naive(now)
     updates["updatedby"] = updates.get("updatedby") or user_id
@@ -988,7 +1327,9 @@ async def update_incident(
     filtered = {k: v for k, v in updates.items() if k in allowed}
     await database.execute(incidents_table.update().where(incidents_table.c.id == incident_id).values(**filtered))
     updated = await database.fetch_one(incidents_table.select().where(incidents_table.c.id == incident_id))
-    return _incident_row_to_read(dict(updated))
+    incident = _incident_row_to_read(dict(updated))
+    await _attach_reported_by_to_single(incident)
+    return incident
 
 
 @router.delete("/{incident_id}", status_code=status.HTTP_204_NO_CONTENT)

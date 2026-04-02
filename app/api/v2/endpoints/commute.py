@@ -160,13 +160,14 @@ async def create_trip(body: TripCreate) -> TripDetailRead:
             sa.and_(users_table.c.id == body.user_id, users_table.c.datedeleted.is_(None))
         )
     )
-    if user_row and user_row.get("email"):
+    user_dict = dict(user_row) if user_row else None
+    if user_dict and user_dict.get("email"):
         from_text = body.start_station or body.start_address or "—"
         to_text = body.end_station or body.end_address or "—"
         booking_time_text = starttime.strftime("%Y-%m-%d %H:%M")
         present_time_text = (starttime - dt.timedelta(minutes=10)).strftime("%Y-%m-%d %H:%M")
         await send_trip_booking_email(
-            email=str(user_row["email"]),
+            email=str(user_dict["email"]),
             from_text=str(from_text),
             to_text=str(to_text),
             booking_time_text=booking_time_text,

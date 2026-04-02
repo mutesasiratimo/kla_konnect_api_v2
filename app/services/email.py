@@ -157,3 +157,33 @@ async def send_trip_booking_email(
 
     await _safe_send(_do)
 
+
+async def send_incident_assigned_email(
+    email: str,
+    *,
+    recipient_name: str,
+    category_name: str,
+    address_text: str,
+    incident_title: str,
+    cta_url: str,
+) -> None:
+    """Notify a user that an incident was assigned to their role (HTML + optional CTA)."""
+
+    async def _do():
+        message_schema = MessageSchema(
+            subject="Incident assigned to your role",
+            recipients=[email],
+            template_body={
+                "recipient_name": recipient_name,
+                "category_name": category_name,
+                "address_text": address_text,
+                "incident_title": incident_title,
+                "cta_url": (cta_url or "").strip(),
+            },
+            subtype=MessageType.html,
+        )
+        fm = FastMail(conf)
+        await fm.send_message(message_schema, template_name="incident_assigned.html")
+
+    await _safe_send(_do)
+

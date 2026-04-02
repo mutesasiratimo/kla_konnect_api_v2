@@ -14,6 +14,7 @@ import sqlalchemy as sa
 from pydantic import BaseModel, Field
 
 from app.db.database import metadata
+from app.models.user import UserRead
 
 
 class IncidentAttachmentKind(str, Enum):
@@ -31,6 +32,11 @@ class IncidentWorkflowStatus(str, Enum):
     open = "1"
     resolved = "2"
     rejected = "3"
+
+
+class IncidentReactionKind(str, Enum):
+    like = "like"
+    dislike = "dislike"
 
 
 def workflow_status_from_value(v: str | IncidentWorkflowStatus | None) -> Optional[IncidentWorkflowStatus]:
@@ -86,6 +92,9 @@ incidents_table = sa.Table(
     sa.Column("address", sa.String, nullable=True),
     sa.Column("addresslat", sa.Float, nullable=True),
     sa.Column("addresslong", sa.Float, nullable=True),
+    sa.Column("likes_count", sa.Integer, nullable=False, server_default=sa.text("0")),
+    sa.Column("dislikes_count", sa.Integer, nullable=False, server_default=sa.text("0")),
+    sa.Column("views_count", sa.Integer, nullable=False, server_default=sa.text("0")),
     sa.Column("upvotes", sa.Integer, nullable=False, server_default=sa.text("0")),
     sa.Column("cause", sa.String, nullable=True),
     sa.Column("fulldisruption", sa.Boolean, nullable=True, server_default=sa.text("false")),
@@ -100,6 +109,40 @@ incidents_table = sa.Table(
     sa.Column("status", sa.String, nullable=True),
     sa.Column("datedeleted", sa.DateTime, nullable=True),
     sa.Column("client_request_id", sa.String, nullable=True),
+    sa.Column(
+        "assigned_role_id",
+        sa.String,
+        sa.ForeignKey("roles.id", ondelete="SET NULL"),
+        nullable=True,
+    ),
+)
+
+incident_reactions_table = sa.Table(
+    "incident_reactions",
+    metadata,
+    sa.Column("id", sa.String, primary_key=True, default=lambda: str(uuid.uuid4())),
+    sa.Column(
+        "incident_id",
+        sa.String,
+        sa.ForeignKey("incidents.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    ),
+    sa.Column(
+        "user_id",
+        sa.String,
+        sa.ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+        index=True,
+    ),
+    sa.Column("reaction", sa.String, nullable=False),
+    # Audit fields
+    sa.Column("datecreated", sa.DateTime, nullable=False, default=dt.datetime.utcnow),
+    sa.Column("createdby", sa.String, nullable=True),
+    sa.Column("dateupdated", sa.DateTime, nullable=True),
+    sa.Column("updatedby", sa.String, nullable=True),
+    sa.Column("datedeleted", sa.DateTime, nullable=True),
+    sa.UniqueConstraint("incident_id", "user_id", name="uq_incident_reactions_incident_user"),
 )
 
 
@@ -216,8 +259,13 @@ class IncidentCreate(IncidentBase):
 class IncidentRead(IncidentBase):
     id: str
     upvotes: int = 0
+    assigned_role_id: Optional[str] = None
+    likes_count: int = 0
+    dislikes_count: int = 0
+    views_count: int = 0
     datecreated: dt.datetime
     createdby: Optional[str] = None
+    reported_by: Optional[UserRead] = None
     dateupdated: Optional[dt.datetime] = None
     updatedby: Optional[str] = None
 
@@ -243,7 +291,12 @@ class IncidentUpdate(BaseModel):
     decibels: Optional[float] = None
     startdate: Optional[dt.datetime] = None
     enddate: Optional[dt.datetime] = None
+    assigned_role_id: Optional[str] = None
     updatedby: Optional[str] = None
+
+
+class IncidentReactionSetPayload(BaseModel):
+    reaction: IncidentReactionKind
 
 
 class IncidentWithCategoryRead(BaseModel):
@@ -259,6 +312,9 @@ class IncidentWithCategoryRead(BaseModel):
     addresslat: Optional[float] = None
     addresslong: Optional[float] = None
     upvotes: int = 0
+    likes_count: int = 0
+    dislikes_count: int = 0
+    views_count: int = 0
     category_name: Optional[str] = None
     category_image: Optional[str] = None
     category_description: Optional[str] = None
@@ -275,9 +331,22 @@ class IncidentWithCategoryRead(BaseModel):
     cause: Optional[str] = None
     fulldisruption: Optional[bool] = None
     decibels: Optional[float] = None
+    assigned_role_id: Optional[str] = None
+    reported_by: Optional[UserRead] = None
 
     class Config:
         from_attributes = True
+
+
+class IncidentAssignRequest(BaseModel):
+    """Assign an incident to all users mapped to a role (user_roles and legacy users.role_id)."""
+
+    role_id: str
+
+
+class IncidentAssignResponse(BaseModel):
+    incident: IncidentRead
+    notified_users: int
 
 
 class IncidentStatusPayload(BaseModel):

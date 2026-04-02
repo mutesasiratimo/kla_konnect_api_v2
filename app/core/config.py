@@ -1,6 +1,11 @@
 from functools import lru_cache
+from pathlib import Path
+
 from pydantic import EmailStr, field_validator
 from pydantic_settings import BaseSettings
+
+# Repo root (app/core/config.py → …/app/core → …/app → project root)
+_PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 
 
 class Settings(BaseSettings):
@@ -48,8 +53,11 @@ class Settings(BaseSettings):
     SMS_SENDER: str | None = None
 
     # FCM (Firebase Cloud Messaging)
-    FCM_CREDENTIALS_PATH: str | None = None
-    FCM_SERVER_KEY: str | None = None  # Legacy HTTP API key
+    FCM_CREDENTIALS_PATH: str | None = None  # Service account JSON → HTTP v1 (device + topic)
+    FCM_SERVER_KEY: str | None = None  # Legacy HTTP API key (device tokens only, if v1 path unset)
+
+    # Web app base URL for email CTAs (e.g. https://app.example.com — no trailing slash)
+    FRONTEND_APP_URL: str | None = None
 
     # Zabure Pay (mobile money collect/send; see app/services/zabure_pay.py)
     ZABURE_BASE_URL: str = "https://pay.zabure.com"
@@ -80,6 +88,16 @@ class Settings(BaseSettings):
                 # "http://127.0.0.1:3000",
             ]
         return v
+
+    @field_validator("FCM_CREDENTIALS_PATH", mode="after")
+    @classmethod
+    def _resolve_fcm_credentials_path(cls, v: str | None) -> str | None:
+        if v is None or not str(v).strip():
+            return None
+        p = Path(str(v).strip())
+        if not p.is_absolute():
+            p = _PROJECT_ROOT / p
+        return str(p.resolve())
 
 
 @lru_cache

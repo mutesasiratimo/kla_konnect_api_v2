@@ -1,4 +1,5 @@
 import uuid
+import logging
 from typing import List, Optional
 
 import sqlalchemy as sa
@@ -18,11 +19,14 @@ from app.models.news import (
 )
 from app.models.pagination import PaginatedResponse, build_paginated_response
 from app.models.user import users_table
+from app.services.notifications import send_fcm_v1_to_topic
 
 
 metadata.create_all(bind=engine)
 
 router = APIRouter(prefix="/news", tags=["news"])
+
+logger = logging.getLogger(__name__)
 
 
 def _article_row_to_read(row: dict) -> NewsArticleRead:
@@ -191,7 +195,33 @@ async def create_news_article(payload: NewsArticleCreate) -> NewsArticleRead:
     row = await database.fetch_one(news_articles_table.select().where(news_articles_table.c.id == article_id))
     if not row:
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Article not created.")
-    return _article_row_to_read(dict(row))
+    article = _article_row_to_read(dict(row))
+
+    # Publish news to FCM topic when status becomes "published" (=1).
+    try:
+        if int(article.status) == 1:
+            category_name = str((dict(category).get("name") if category else None) or "News")
+            ok = await send_fcm_v1_to_topic(
+                "news-alerts",
+                title="",
+                body="",
+                data={
+                    "topic": "news-alerts",
+                    "type": "news-alert",
+                    "title": article.title,
+                    "body": category_name,
+                    "deeplink": "klakonnect://news",
+                    "article_id": article.id,
+                    "category_name": category_name,
+                },
+                include_notification=False,
+            )
+            if not ok:
+                logger.warning("FCM topic news-alerts publish failed (article_id=%s)", article.id)
+    except Exception as e:
+        logger.warning("FCM topic news-alerts publish error: %s", e)
+
+    return article
 
 
 @router.get("/articles", response_model=List[NewsArticleRead])
@@ -281,6 +311,7 @@ async def update_news_article(article_id: str, payload: NewsArticleUpdate) -> Ne
     if not row:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Article not found.")
 
+    prev_status = int(row["status"] or 0)
     updates = payload.model_dump(exclude_unset=True)
     if not updates:
         return _article_row_to_read(dict(row))
@@ -297,7 +328,36 @@ async def update_news_article(article_id: str, payload: NewsArticleUpdate) -> Ne
     updated = await database.fetch_one(news_articles_table.select().where(news_articles_table.c.id == article_id))
     if not updated:
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Article not updated.")
-    return _article_row_to_read(dict(updated))
+    article = _article_row_to_read(dict(updated))
+
+    # Broadcast to topic when it transitions into "published" (=1).
+    try:
+        new_status = int(article.status) if article.status is not None else 0
+        if new_status == 1 and prev_status != 1:
+            # Best-effort category name; article already has category_id.
+            cat = await database.fetch_one(news_categories_table.select().where(news_categories_table.c.id == article.category_id))
+            category_name = str((dict(cat).get("name") if cat else None) or "News")
+            ok = await send_fcm_v1_to_topic(
+                "news-alerts",
+                title="",
+                body="",
+                data={
+                    "topic": "news-alerts",
+                    "type": "news-alert",
+                    "title": article.title,
+                    "body": category_name,
+                    "deeplink": "klakonnect://news",
+                    "article_id": article.id,
+                    "category_name": category_name,
+                },
+                include_notification=False,
+            )
+            if not ok:
+                logger.warning("FCM topic news-alerts publish failed (article_id=%s)", article.id)
+    except Exception as e:
+        logger.warning("FCM topic news-alerts publish error: %s", e)
+
+    return article
 
 
 @router.delete("/articles/{article_id}", status_code=status.HTTP_204_NO_CONTENT)

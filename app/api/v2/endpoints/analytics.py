@@ -52,12 +52,18 @@ def _validate_date_range(from_date: dt.datetime | None, to_date: dt.datetime | N
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="from_date cannot be after to_date.")
 
 
-def _incident_filters(from_date: dt.datetime | None, to_date: dt.datetime | None):
+def _incident_filters(
+    from_date: dt.datetime | None,
+    to_date: dt.datetime | None,
+    is_city_report: bool | None = None,
+):
     conds = [incidents_table.c.datedeleted.is_(None)]
     if from_date is not None:
         conds.append(incidents_table.c.datecreated >= to_utc_naive(to_utc_aware(from_date)))
     if to_date is not None:
         conds.append(incidents_table.c.datecreated <= to_utc_naive(to_utc_aware(to_date)))
+    if is_city_report is not None:
+        conds.append(incidents_table.c.iscityreport.is_(is_city_report))
     return conds
 
 
@@ -160,13 +166,14 @@ async def dashboard_summary_stats(
     from_date: dt.datetime | None = Query(None),
     to_date: dt.datetime | None = Query(None),
     as_of: dt.datetime | None = Query(None),
+    iscityreport: bool | None = Query(None, description="Filter incidents by city-report flag."),
 ) -> dict:
     _validate_date_range(from_date, to_date)
     as_of_dt = to_utc_aware(as_of) if as_of else utc_now()
 
     # Incidents status mapping aligned with current workflow codes:
     # 0=archived, 1=live/open, 2=resolved, 3=rejected
-    incident_conds = _incident_filters(from_date, to_date)
+    incident_conds = _incident_filters(from_date, to_date, iscityreport)
     incident_base = sa.and_(*incident_conds)
     total_row = await database.fetch_one(sa.select(sa.func.count()).select_from(incidents_table).where(incident_base))
     total_incidents = int(total_row[0]) if total_row and total_row[0] is not None else 0
@@ -248,11 +255,12 @@ async def incidents_vs_time(
     from_date: dt.datetime | None = Query(None),
     to_date: dt.datetime | None = Query(None),
     as_of: dt.datetime | None = Query(None),
+    iscityreport: bool | None = Query(None, description="Filter incidents by city-report flag."),
 ) -> dict:
     _validate_date_range(from_date, to_date)
     as_of_dt = to_utc_aware(as_of) if as_of else utc_now()
     year = as_of_dt.year
-    conds = _incident_filters(from_date, to_date)
+    conds = _incident_filters(from_date, to_date, iscityreport)
 
     monthly = []
     for m in range(1, 13):
@@ -305,10 +313,10 @@ async def incidents_vs_time(
 async def incidents_by_category(
     from_date: dt.datetime | None = Query(None),
     to_date: dt.datetime | None = Query(None),
+    iscityreport: bool = Query(False, description="Filter incidents by city-report flag."),
 ) -> dict:
     _validate_date_range(from_date, to_date)
-    conds = _incident_filters(from_date, to_date)
-    conds.append(incidents_table.c.iscityreport.is_(False))
+    conds = _incident_filters(from_date, to_date, iscityreport)
     join_stmt = incidents_table.join(
         incident_categories_table,
         incidents_table.c.incident_category_id == incident_categories_table.c.id,

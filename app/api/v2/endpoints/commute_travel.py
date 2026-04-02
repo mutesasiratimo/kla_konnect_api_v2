@@ -247,8 +247,9 @@ async def create_beneficiary(body: CommuteBeneficiaryCreate) -> CommuteBeneficia
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Beneficiary has no wallet. Create one via POST /wallet/bootstrap/{user_id} first.",
         )
-    ben_wallet_id = ben_wallet["id"]
-    if sponsor.get("currency") != ben_wallet.get("currency"):
+    ben_wallet_dict = dict(ben_wallet)
+    ben_wallet_id = ben_wallet_dict["id"]
+    if sponsor.get("currency") != ben_wallet_dict.get("currency"):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Sponsor and beneficiary wallet currencies must match.")
 
     dup = await database.fetch_one(
