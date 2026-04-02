@@ -71,7 +71,7 @@ async def send_email(to: str, subject: str, body_html: str) -> None:
 async def send_verification_email(email: str, code: str) -> None:
     async def _do():
         message = MessageSchema(
-            subject="Verify your DMMP account",
+            subject="Verify your Kla Konnect account",
             recipients=[email],
             template_body={"code": code},
             subtype=MessageType.html,
@@ -85,7 +85,7 @@ async def send_verification_email(email: str, code: str) -> None:
 async def send_password_reset_email(email: str, code: str) -> None:
     async def _do():
         message = MessageSchema(
-            subject="Reset your DMMP password",
+            subject="Reset your Kla Konnect password",
             recipients=[email],
             template_body={"code": code},
             subtype=MessageType.html,
@@ -101,7 +101,7 @@ async def send_welcome_email(email: str, full_name: str | None = None) -> None:
 
     async def _do():
         message = MessageSchema(
-            subject="Welcome to the Digital Mobility Management Platform",
+            subject="Welcome to Kla Konnect",
             recipients=[email],
             template_body={"full_name": full_name or ""},
             subtype=MessageType.html,
@@ -171,7 +171,7 @@ async def send_incident_assigned_email(
 
     async def _do():
         message_schema = MessageSchema(
-            subject="Incident assigned to your role",
+            subject="Incident assigned to you (Kla Konnect)",
             recipients=[email],
             template_body={
                 "recipient_name": recipient_name,
@@ -184,6 +184,36 @@ async def send_incident_assigned_email(
         )
         fm = FastMail(conf)
         await fm.send_message(message_schema, template_name="incident_assigned.html")
+
+    await _safe_send(_do)
+
+
+async def send_incident_status_change_email(
+    email: str,
+    *,
+    recipient_name: str,
+    incident_title: str,
+    incident_address: str,
+    incident_date_text: str,
+    new_status_label: str,
+    cta_url: str,
+) -> None:
+    async def _do():
+        message_schema = MessageSchema(
+            subject="Incident status update (Kla Konnect)",
+            recipients=[email],
+            template_body={
+                "recipient_name": recipient_name,
+                "incident_title": incident_title,
+                "incident_address": incident_address,
+                "incident_date_text": incident_date_text,
+                "new_status_label": new_status_label,
+                "cta_url": (cta_url or "").strip(),
+            },
+            subtype=MessageType.html,
+        )
+        fm = FastMail(conf)
+        await fm.send_message(message_schema, template_name="incident_status_changed.html")
 
     await _safe_send(_do)
 

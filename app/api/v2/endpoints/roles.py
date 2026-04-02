@@ -246,6 +246,12 @@ async def list_roles_with_permissions() -> list[RoleWithPermissionsRead]:
     return [_role_row_to_read(dict(r)) for r in rows]
 
 
+@router.get("/permissions", response_model=list[str])
+async def list_permissions() -> list[str]:
+    """Return the full list of permissions available in the system."""
+    return PERMISSIONS
+
+
 @router.get("/{role_id}", response_model=RoleWithPermissionsRead)
 async def get_role(role_id: str) -> RoleWithPermissionsRead:
     row = await database.fetch_one(
@@ -320,12 +326,6 @@ async def set_role_permissions(role_id: str, payload: RolePermissionsUpdateReque
     )
     updated = await database.fetch_one(roles_table.select().where(roles_table.c.id == role_id))
     return _role_row_to_read(dict(updated))
-
-
-@router.get("/permissions", response_model=list[str])
-async def list_permissions() -> list[str]:
-    """Return the full list of permissions available in the system."""
-    return PERMISSIONS
 
 
 @router.get("/{role_id}/permissions", response_model=list[str])

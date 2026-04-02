@@ -56,6 +56,7 @@ def _incident_filters(
     from_date: dt.datetime | None,
     to_date: dt.datetime | None,
     is_city_report: bool | None = None,
+    include_pending: bool = False,
 ):
     conds = [incidents_table.c.datedeleted.is_(None)]
     if from_date is not None:
@@ -64,6 +65,8 @@ def _incident_filters(
         conds.append(incidents_table.c.datecreated <= to_utc_naive(to_utc_aware(to_date)))
     if is_city_report is not None:
         conds.append(incidents_table.c.iscityreport.is_(is_city_report))
+    if not include_pending:
+        conds.append(incidents_table.c.status != "0")
     return conds
 
 
@@ -171,15 +174,16 @@ async def dashboard_summary_stats(
     _validate_date_range(from_date, to_date)
     as_of_dt = to_utc_aware(as_of) if as_of else utc_now()
 
-    # Incidents status mapping aligned with current workflow codes:
-    # 0=archived, 1=live/open, 2=resolved, 3=rejected
-    incident_conds = _incident_filters(from_date, to_date, iscityreport)
+    # Incidents status mapping:
+    # 0=pending/draft, 1=live/open, 2=resolved, 3=rejected, 4=archived
+    # Dashboard includes pending to reflect queue/backlog.
+    incident_conds = _incident_filters(from_date, to_date, iscityreport, include_pending=True)
     incident_base = sa.and_(*incident_conds)
     total_row = await database.fetch_one(sa.select(sa.func.count()).select_from(incidents_table).where(incident_base))
     total_incidents = int(total_row[0]) if total_row and total_row[0] is not None else 0
 
-    status_counts = {"0": 0, "1": 0, "2": 0, "3": 0}
-    for st in ("0", "1", "2", "3"):
+    status_counts = {"0": 0, "1": 0, "2": 0, "3": 0, "4": 0}
+    for st in ("0", "1", "2", "3", "4"):
         row = await database.fetch_one(
             sa.select(sa.func.count())
             .select_from(incidents_table)
@@ -189,10 +193,10 @@ async def dashboard_summary_stats(
 
     incidents_obj = DashboardIncidentStats(
         total=total_incidents,
-        pending=0,  # reserved alias; current mapping uses "archived" for status 0
+        pending=status_counts["0"],
         live=status_counts["1"],
         resolved=status_counts["2"],
-        archived=status_counts["0"],
+        archived=status_counts["4"],
         rejected=status_counts["3"],
     )
 
@@ -245,7 +249,13 @@ async def dashboard_summary_stats(
         "revenue_streams": streams_obj,
         "meta": {
             "as_of": as_of_dt.isoformat(),
-            "incident_status_mapping": {"0": "archived", "1": "live", "2": "resolved", "3": "rejected"},
+            "incident_status_mapping": {
+                "0": "pending",
+                "1": "live",
+                "2": "resolved",
+                "3": "rejected",
+                "4": "archived",
+            },
         },
     }
 
@@ -256,11 +266,12 @@ async def incidents_vs_time(
     to_date: dt.datetime | None = Query(None),
     as_of: dt.datetime | None = Query(None),
     iscityreport: bool | None = Query(None, description="Filter incidents by city-report flag."),
+    include_pending: bool = Query(False, description="Include pending/draft incidents (status=0). Default false."),
 ) -> dict:
     _validate_date_range(from_date, to_date)
     as_of_dt = to_utc_aware(as_of) if as_of else utc_now()
     year = as_of_dt.year
-    conds = _incident_filters(from_date, to_date, iscityreport)
+    conds = _incident_filters(from_date, to_date, iscityreport, include_pending=include_pending)
 
     monthly = []
     for m in range(1, 13):
@@ -314,9 +325,10 @@ async def incidents_by_category(
     from_date: dt.datetime | None = Query(None),
     to_date: dt.datetime | None = Query(None),
     iscityreport: bool = Query(False, description="Filter incidents by city-report flag."),
+    include_pending: bool = Query(False, description="Include pending/draft incidents (status=0). Default false."),
 ) -> dict:
     _validate_date_range(from_date, to_date)
-    conds = _incident_filters(from_date, to_date, iscityreport)
+    conds = _incident_filters(from_date, to_date, iscityreport, include_pending=include_pending)
     join_stmt = incidents_table.join(
         incident_categories_table,
         incidents_table.c.incident_category_id == incident_categories_table.c.id,

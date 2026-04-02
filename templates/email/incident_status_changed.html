@@ -1,0 +1,104 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>Incident status updated</title>
+    <style>
+      body {
+        font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI",
+          sans-serif;
+        background-color: #f5f5f5;
+        margin: 0;
+        padding: 0;
+      }
+      .wrapper {
+        max-width: 520px;
+        margin: 32px auto;
+        background-color: #ffffff;
+        border-radius: 8px;
+        overflow: hidden;
+        box-shadow: 0 10px 30px rgba(0, 0, 0, 0.08);
+      }
+      .header {
+        background-color: #000000;
+        color: #ffffff;
+        padding: 20px 24px;
+      }
+      .header h1 {
+        margin: 0;
+        font-size: 20px;
+        letter-spacing: 0.03em;
+      }
+      .content {
+        padding: 24px;
+        color: #222222;
+        line-height: 1.6;
+        font-size: 14px;
+      }
+      .detail {
+        margin: 16px 0;
+        padding: 14px 16px;
+        background: #fafafa;
+        border-radius: 6px;
+        border: 1px solid #eeeeee;
+      }
+      .cta-wrap {
+        margin: 24px 0 8px;
+        text-align: center;
+      }
+      .cta {
+        display: inline-block;
+        padding: 12px 28px;
+        background-color: #000000;
+        color: #ffffff !important;
+        text-decoration: none;
+        border-radius: 6px;
+        font-weight: 600;
+        font-size: 15px;
+      }
+      .footer {
+        padding: 16px 24px 20px;
+        font-size: 12px;
+        color: #777777;
+        border-top: 1px solid #eeeeee;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="wrapper">
+      <div class="header">
+        <h1>Kla Konnect</h1>
+      </div>
+
+      <div class="content">
+        <p>Hi {{ recipient_name }},</p>
+        <p>
+          Your incident has been updated to <strong>{{ new_status_label }}</strong>.
+        </p>
+
+        <div class="detail">
+          <div><strong>Title:</strong> {{ incident_title }}</div>
+          <div><strong>Address:</strong> {{ incident_address }}</div>
+          <div><strong>Date:</strong> {{ incident_date_text }}</div>
+        </div>
+
+        {% if cta_url %}
+        <div class="cta-wrap">
+          <a class="cta" href="{{ cta_url }}" target="_blank" rel="noopener noreferrer"
+            >View incident</a
+          >
+        </div>
+        <p style="margin-top: 20px; font-size: 12px; color: #64748b; word-break: break-all;">
+          If the button does not work, copy this link into your browser:<br />
+          {{ cta_url }}
+        </p>
+        {% endif %}
+      </div>
+
+      <div class="footer">
+        Kampala Capital City Authority &mdash; Kla Konnect
+      </div>
+    </div>
+  </body>
+</html>
+

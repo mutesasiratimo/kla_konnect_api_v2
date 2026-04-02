@@ -40,7 +40,7 @@ class Settings(BaseSettings):
     MAIL_FROM: EmailStr | None = None
     MAIL_PORT: int | None = None
     MAIL_SERVER: str | None = None
-    MAIL_FROM_NAME: str | None = "Digital Mobility Management Platform"
+    MAIL_FROM_NAME: str | None = "Kla Konnect"
 
     # Auth / security (to be wired when we port JWT and roles)
     JWT_SECRET_KEY: str | None = None

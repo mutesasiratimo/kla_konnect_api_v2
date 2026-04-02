@@ -1,8 +1,12 @@
 """
 Incident reporting: categories (with optional parent), incidents, and attachments.
 
-Workflow status (stored as string in DB for legacy compatibility):
-  archived="0", open="1", resolved="2", rejected="3"
+Workflow status (stored as string in DB):
+  pending/draft="0" (default for normal incidents)
+  live/published="1" (default for city reports)
+  resolved="2"
+  rejected="3"
+  archived="4"
 """
 import datetime as dt
 import math
@@ -28,10 +32,11 @@ class IncidentAttachmentKind(str, Enum):
 class IncidentWorkflowStatus(str, Enum):
     """Canonical incident workflow; serializes to legacy string codes."""
 
-    archived = "0"
-    open = "1"
+    pending = "0"
+    open = "1"  # live/published
     resolved = "2"
     rejected = "3"
+    archived = "4"
 
 
 class IncidentReactionKind(str, Enum):
@@ -244,7 +249,7 @@ class IncidentBase(BaseModel):
         description="If omitted or null on register, stored as current UTC time.",
     )
     enddate: Optional[dt.datetime] = None  # valid-until for listings; NULL = no time limit
-    status: IncidentWorkflowStatus = IncidentWorkflowStatus.open
+    status: IncidentWorkflowStatus = IncidentWorkflowStatus.pending
 
 
 class IncidentCreate(IncidentBase):

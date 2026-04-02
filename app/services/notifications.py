@@ -17,7 +17,11 @@ from google.oauth2 import service_account
 from app.core.config import get_settings
 from app.db.database import database
 from app.models.user import users_table
-from app.services.email import send_incident_assigned_email, send_onboard_revenue_stream_email
+from app.services.email import (
+    send_incident_assigned_email,
+    send_incident_status_change_email,
+    send_onboard_revenue_stream_email,
+)
 from app.services.sms import send_sms as _send_sms
 
 logger = logging.getLogger(__name__)
@@ -321,6 +325,8 @@ async def notify_incident_status_change(
     incident_name: str,
     incident_id: str,
     new_status: str,
+    incident_address: str | None = None,
+    incident_datecreated: Any | None = None,
 ) -> None:
     """
     Notify the reporter when an incident workflow status changes
@@ -329,28 +335,65 @@ async def notify_incident_status_change(
     if not reporter_user_id:
         return
     label_map = {
-        "0": "archived",
-        "1": "open",
+        "0": "pending",
+        "1": "live",
         "2": "resolved",
         "3": "rejected",
+        "4": "archived",
     }
     label = label_map.get(str(new_status), str(new_status))
     title = "Incident update"
     short_id = incident_id[:8] if len(incident_id) >= 8 else incident_id
-    body = f'Your report "{incident_name}" ({short_id}…) is now {label}.'
+    address_text = (incident_address or "").strip() or "Location not specified"
+    date_text = ""
+    try:
+        if incident_datecreated is not None:
+            # best-effort display; the value is typically naive UTC from DB
+            date_text = str(incident_datecreated)
+    except Exception:
+        date_text = ""
+    body = f'Your incident "{incident_name}" ({short_id}…) is now {label}.'
 
     contact = await _get_user_contact(reporter_user_id)
     if contact["email"]:
         try:
-            from app.services.email import send_email
-
-            await send_email(contact["email"], title, f"<p>{body}</p>")
+            row = await database.fetch_one(users_table.select().where(users_table.c.id == reporter_user_id))
+            d = dict(row) if row else {}
+            recipient_name = (
+                (d.get("full_name") or "").strip()
+                or (d.get("firstname") or "").strip()
+                or "there"
+            )
+            settings = get_settings()
+            base = (getattr(settings, "FRONTEND_APP_URL", None) or "").strip().rstrip("/")
+            cta_url = f"{base}/incidents/{incident_id}" if base else ""
+            await send_incident_status_change_email(
+                contact["email"],
+                recipient_name=recipient_name,
+                incident_title=incident_name or "Incident",
+                incident_address=address_text,
+                incident_date_text=(date_text or "—"),
+                new_status_label=label,
+                cta_url=cta_url,
+            )
         except Exception as e:
             logger.warning("Incident status email failed: %s", e)
     if contact["phone"]:
-        await send_sms(contact["phone"], body)
+        sms_body = f'{body} Address: {address_text}' + (f' Date: {date_text}' if date_text else "")
+        await send_sms(contact["phone"], sms_body)
     if contact.get("fcm_token"):
-        await send_fcm(contact["fcm_token"], title, body, data={"incident_id": incident_id, "status": str(new_status)})
+        await send_fcm(
+            contact["fcm_token"],
+            title,
+            body,
+            data={
+                "incident_id": incident_id,
+                "status": str(new_status),
+                "incident_title": incident_name or "",
+                "address": address_text,
+                "datecreated": date_text,
+            },
+        )
 
 
 async def notify_incident_assigned_to_users(

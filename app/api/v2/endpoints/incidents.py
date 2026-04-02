@@ -791,7 +791,11 @@ async def register_incident(
         incident_startdate = g_date_naive
 
     new_id = str(uuid.uuid4())
+    # Default status is pending/draft ("0") for normal incidents.
+    # City reports are published immediately ("1").
     status_val = incident.status.value
+    if bool(incident.iscityreport):
+        status_val = IncidentWorkflowStatus.open.value
     cause_val = incident.cause
     fulldisruption_val = incident.fulldisruption
 
@@ -890,13 +894,16 @@ async def _fetch_incident_detail(incident_id: str) -> IncidentDetailRead:
 async def _notify_if_terminal(prev_status: Optional[str], new_status: str, row: dict) -> None:
     if prev_status == new_status:
         return
-    if str(new_status) not in ("0", "2", "3"):
+    # Notify reporter on terminal outcomes (archived, resolved, rejected).
+    if str(new_status) not in ("2", "3", "4"):
         return
     await notify_incident_status_change(
         reporter_user_id=row.get("createdby"),
         incident_name=row.get("name") or "Incident",
         incident_id=row["id"],
         new_status=str(new_status),
+        incident_address=row.get("address"),
+        incident_datecreated=row.get("datecreated"),
     )
 
 
@@ -913,12 +920,12 @@ async def archive_incident(
     await database.execute(
         incidents_table.update()
         .where(incidents_table.c.id == body.id)
-        .values(status="0", updatedby=ub, dateupdated=to_utc_naive(now))
+        .values(status=IncidentWorkflowStatus.archived.value, updatedby=ub, dateupdated=to_utc_naive(now))
     )
     row = await database.fetch_one(incidents_table.select().where(incidents_table.c.id == body.id))
     assert row
     d = dict(row)
-    await _notify_if_terminal(str(prev["status"]), "0", d)
+    await _notify_if_terminal(str(prev["status"]), IncidentWorkflowStatus.archived.value, d)
     incident = _incident_row_to_read(d)
     await _attach_reported_by_to_single(incident)
     return incident
@@ -934,17 +941,26 @@ async def restore_incident(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Incident not found.")
     now = utc_now()
     ub = body.updatedby or user_id
+    # Restoring an archived incident returns it to its default "published" state:
+    # city reports -> open/live, normal incidents -> pending/draft.
+    restored_status = (
+        IncidentWorkflowStatus.open.value if bool(prev.get("iscityreport")) else IncidentWorkflowStatus.pending.value
+    )
     await database.execute(
         incidents_table.update()
         .where(incidents_table.c.id == body.id)
-        .values(status="1", updatedby=ub, dateupdated=to_utc_naive(now))
+        .values(status=restored_status, updatedby=ub, dateupdated=to_utc_naive(now))
     )
     row = await database.fetch_one(incidents_table.select().where(incidents_table.c.id == body.id))
     assert row
     # Publish city alert to FCM topic when it transitions into open/published state.
     try:
         prev_status = str(prev.get("status") or "")
-        if prev_status != IncidentWorkflowStatus.open.value and bool(row.get("iscityreport")):
+        if (
+            prev_status != IncidentWorkflowStatus.open.value
+            and restored_status == IncidentWorkflowStatus.open.value
+            and bool(row.get("iscityreport"))
+        ):
             cat = await _get_category_or_404(row["incident_category_id"])
             category_name = str(cat.get("name") or "City Alerts")
             address_text = (row.get("address") or "").strip() or "Location not specified"
