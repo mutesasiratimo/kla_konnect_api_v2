@@ -6,6 +6,7 @@ import sqlalchemy as sa
 from pydantic import BaseModel, EmailStr, Field
 
 from app.db.database import metadata
+from app.models.user import UserRead
 
 # Owner and operator are both represented by the same User entity (users table).
 # We use owner_id and primary_operator_id FKs to users; no separate Owner/Operator classes.
@@ -329,6 +330,8 @@ class RevenueStreamOnboardRequest(RevenueStreamBase):
 
 class RevenueStreamRead(RevenueStreamBase):
     id: str
+    owner: Optional[UserRead] = None
+    primary_operator: Optional[UserRead] = None
 
     class Config:
         from_attributes = True

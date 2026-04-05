@@ -445,6 +445,19 @@ async def search_users_live(
     return [_user_row_to_read(dict(row)) for row in rows]
 
 
+@router.get("/{user_id}", response_model=UserRead)
+async def get_user_by_id(user_id: str) -> UserRead:
+    """Return a single non-deleted user by id."""
+    row = await database.fetch_one(
+        users_table.select().where(
+            sa.and_(users_table.c.id == user_id, users_table.c.datedeleted.is_(None))
+        )
+    )
+    if not row:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found.")
+    return _user_row_to_read(dict(row))
+
+
 @router.patch("/{user_id}", response_model=UserRead)
 async def update_user(user_id: str, payload: UserUpdate) -> UserRead:
     """Update user profile: photo, ID/permit attachments, has_permit, permit_expiry_date, permit_no."""

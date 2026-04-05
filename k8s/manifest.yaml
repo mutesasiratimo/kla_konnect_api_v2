@@ -1,0 +1,390 @@
+# Single-file stack: Namespace, ConfigMap, Secret, Postgres (PVC + Deployment + Service), API Deployment,
+# Service, migrate Job. Optional Ingress: see k8s/README.md.
+#
+# Before first apply:
+#   1. Set DB_PASSWORD in Secret and use the SAME value in DATABASE_URL (postgresql://dmmp_user:<password>@postgres-service:5432/dmmp_v2).
+#   2. Replace other Secret placeholders (or manage secrets out-of-band and delete that doc).
+#   3. Create GHCR pull secret if the image is private:
+#        kubectl create secret docker-registry ghcr-pull-secret \
+#          --namespace=dmmp --docker-server=ghcr.io \
+#          --docker-username=YOUR_GH_USER --docker-password=YOUR_PAT
+#
+# Apply everything:
+#   kubectl apply -f k8s/manifest.yaml
+#
+# Migrations (after Secret + DB exist; Job name is fixed — delete old job if re-running):
+#   kubectl delete job -n dmmp dmmp-api-migrate --ignore-not-found
+#   kubectl apply -f k8s/manifest.yaml  # applies Job section too, or apply a copy with only the Job
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: dmmp
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: dmmp-api-config
+  namespace: dmmp
+  labels:
+    app: dmmp
+    component: api
+data:
+  API_PREFIX: "/api/v2"
+  ENVIRONMENT: "production"
+  PROJECT_NAME: "The KCCA UG Platform API v2"
+  JWT_ALGORITHM: "HS256"
+  ACCESS_TOKEN_EXPIRE_MINUTES: "1440"
+  # Comma-separated origins (see app/core/config.py).
+  BACKEND_CORS_ORIGINS: "*"
+  ZABURE_BASE_URL: "https://pay.zabure.com"
+  SOCIALS_AUTO_PUBLISH_ON_NEWS: "false"
+  INCIDENTS_REQUIRE_AUTH_FOR_READ: "false"
+  INCIDENTS_REGISTER_RATE_LIMIT_PER_MINUTE: "30"
+  # Firebase JSON is copied to /app in the image (Dockerfile). Override if you mount elsewhere.
+  FCM_CREDENTIALS_PATH: "/app/kcca-ug-firebase-adminsdk-fbsvc-781b0af203.json"
+  # Set to your web app origin for email links, or leave empty.
+  FRONTEND_APP_URL: ""
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: dmmp-api-secrets
+  namespace: dmmp
+  labels:
+    app: dmmp
+    component: api
+type: Opaque
+stringData:
+  # Postgres container reads DB_PASSWORD; app + migrate Job read DATABASE_URL — keep password in sync.
+  DB_PASSWORD: "4e3w2q11423"
+  DATABASE_URL: "postgresql://dmmp_user:4e3w2q11423@postgres-service:5432/dmmp_v2"
+  JWT_SECRET_KEY: "0o9i8u77089&)*()"
+  MAIL_USERNAME: "mutestimo72@gmail.com"
+  MAIL_PASSWORD: "rxel mxsb fsbm qgpv"
+  MAIL_FROM: "no-reply@dmmp.kcca.go.ug"
+  MAIL_SERVER: "smtp.gmail.com"
+  MAIL_PORT: "587"
+  MAIL_FROM_NAME: "KCCA Kla Konnect"
+  SMS_USERNAME: "spesho@dmarkmobile.com"
+  SMS_PASSWORD: "t4x1sms"
+  SMS_SENDER: "KCCA"
+  ZABURE_API_KEY: "live_YnyjBAdrG2jM2ynHg0UwQeeoNJCJFJ-G"
+  ZABURE_WEBHOOK_SECRET: "0o9i8u77089&)*()"
+  FCM_SERVER_KEY: "AIzaSyC0tHpXwE0jQY_vE5Qn4s46-_yUq9Y63FU"
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: postgres-pvc
+  namespace: dmmp
+  labels:
+    app: postgres
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 5Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: postgres
+  namespace: dmmp
+  labels:
+    app: postgres
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: postgres
+  template:
+    metadata:
+      labels:
+        app: postgres
+    spec:
+      containers:
+        - name: postgres
+          image: postgres:16
+          ports:
+            - containerPort: 5432
+              name: postgres
+          env:
+            - name: POSTGRES_DB
+              value: "dmmp_v2"
+            - name: POSTGRES_USER
+              value: "dmmp_user"
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: dmmp-api-secrets
+                  key: DB_PASSWORD
+          volumeMounts:
+            - name: postgres-storage
+              mountPath: /var/lib/postgresql/data
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "256Mi"
+            limits:
+              cpu: "1"
+              memory: "1Gi"
+      volumes:
+        - name: postgres-storage
+          persistentVolumeClaim:
+            claimName: postgres-pvc
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: postgres-service
+  namespace: dmmp
+  labels:
+    app: postgres
+spec:
+  selector:
+    app: postgres
+  ports:
+    - name: postgres
+      port: 5432
+      targetPort: postgres
+      protocol: TCP
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: dmmp-api
+  namespace: dmmp
+  labels:
+    app: dmmp
+    component: api
+spec:
+  replicas: 2
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      app: dmmp
+      component: api
+  template:
+    metadata:
+      labels:
+        app: dmmp
+        component: api
+    spec:
+      imagePullSecrets:
+        - name: ghcr-pull-secret
+      containers:
+        - name: api
+          image: ghcr.io/mutesasiratimo/dmmp_api_v2:latest
+          imagePullPolicy: Always
+          ports:
+            - name: http
+              containerPort: 8040
+              protocol: TCP
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: dmmp-api-secrets
+                  key: DATABASE_URL
+            - name: JWT_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: dmmp-api-secrets
+                  key: JWT_SECRET_KEY
+            - name: MAIL_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: dmmp-api-secrets
+                  key: MAIL_USERNAME
+            - name: MAIL_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: dmmp-api-secrets
+                  key: MAIL_PASSWORD
+            - name: MAIL_FROM
+              valueFrom:
+                secretKeyRef:
+                  name: dmmp-api-secrets
+                  key: MAIL_FROM
+            - name: MAIL_SERVER
+              valueFrom:
+                secretKeyRef:
+                  name: dmmp-api-secrets
+                  key: MAIL_SERVER
+            - name: MAIL_PORT
+              valueFrom:
+                secretKeyRef:
+                  name: dmmp-api-secrets
+                  key: MAIL_PORT
+            - name: MAIL_FROM_NAME
+              valueFrom:
+                secretKeyRef:
+                  name: dmmp-api-secrets
+                  key: MAIL_FROM_NAME
+            - name: SMS_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: dmmp-api-secrets
+                  key: SMS_USERNAME
+            - name: SMS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: dmmp-api-secrets
+                  key: SMS_PASSWORD
+            - name: SMS_SENDER
+              valueFrom:
+                secretKeyRef:
+                  name: dmmp-api-secrets
+                  key: SMS_SENDER
+            - name: ZABURE_API_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: dmmp-api-secrets
+                  key: ZABURE_API_KEY
+            - name: ZABURE_WEBHOOK_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: dmmp-api-secrets
+                  key: ZABURE_WEBHOOK_SECRET
+            - name: FCM_SERVER_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: dmmp-api-secrets
+                  key: FCM_SERVER_KEY
+            - name: JWT_ALGORITHM
+              valueFrom:
+                configMapKeyRef:
+                  name: dmmp-api-config
+                  key: JWT_ALGORITHM
+            - name: ACCESS_TOKEN_EXPIRE_MINUTES
+              valueFrom:
+                configMapKeyRef:
+                  name: dmmp-api-config
+                  key: ACCESS_TOKEN_EXPIRE_MINUTES
+            - name: API_PREFIX
+              valueFrom:
+                configMapKeyRef:
+                  name: dmmp-api-config
+                  key: API_PREFIX
+            - name: ENVIRONMENT
+              valueFrom:
+                configMapKeyRef:
+                  name: dmmp-api-config
+                  key: ENVIRONMENT
+            - name: PROJECT_NAME
+              valueFrom:
+                configMapKeyRef:
+                  name: dmmp-api-config
+                  key: PROJECT_NAME
+            - name: BACKEND_CORS_ORIGINS
+              valueFrom:
+                configMapKeyRef:
+                  name: dmmp-api-config
+                  key: BACKEND_CORS_ORIGINS
+            - name: ZABURE_BASE_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: dmmp-api-config
+                  key: ZABURE_BASE_URL
+            - name: SOCIALS_AUTO_PUBLISH_ON_NEWS
+              valueFrom:
+                configMapKeyRef:
+                  name: dmmp-api-config
+                  key: SOCIALS_AUTO_PUBLISH_ON_NEWS
+            - name: FCM_CREDENTIALS_PATH
+              valueFrom:
+                configMapKeyRef:
+                  name: dmmp-api-config
+                  key: FCM_CREDENTIALS_PATH
+            - name: FRONTEND_APP_URL
+              valueFrom:
+                configMapKeyRef:
+                  name: dmmp-api-config
+                  key: FRONTEND_APP_URL
+            - name: INCIDENTS_REQUIRE_AUTH_FOR_READ
+              valueFrom:
+                configMapKeyRef:
+                  name: dmmp-api-config
+                  key: INCIDENTS_REQUIRE_AUTH_FOR_READ
+            - name: INCIDENTS_REGISTER_RATE_LIMIT_PER_MINUTE
+              valueFrom:
+                configMapKeyRef:
+                  name: dmmp-api-config
+                  key: INCIDENTS_REGISTER_RATE_LIMIT_PER_MINUTE
+          readinessProbe:
+            httpGet:
+              path: /api/v2/
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /api/v2/
+              port: http
+            initialDelaySeconds: 15
+            periodSeconds: 20
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "256Mi"
+            limits:
+              cpu: "1"
+              memory: "1Gi"
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: dmmp-api
+  namespace: dmmp
+  labels:
+    app: dmmp
+    component: api
+spec:
+  type: ClusterIP
+  selector:
+    app: dmmp
+    component: api
+  ports:
+    - name: http
+      port: 8040
+      targetPort: http
+      protocol: TCP
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: dmmp-api-migrate
+  namespace: dmmp
+  labels:
+    app: dmmp
+    component: migrate
+spec:
+  ttlSecondsAfterFinished: 600
+  backoffLimit: 2
+  template:
+    metadata:
+      labels:
+        app: dmmp
+        component: migrate
+    spec:
+      restartPolicy: Never
+      imagePullSecrets:
+        - name: ghcr-pull-secret
+      containers:
+        - name: migrate
+          image: ghcr.io/mutesasiratimo/dmmp_api_v2:latest
+          imagePullPolicy: Always
+          command: ["alembic", "upgrade", "head"]
+          workingDir: /app
+          env:
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: dmmp-api-secrets
+                  key: DATABASE_URL

@@ -128,7 +128,12 @@ PERMISSIONS: List[str] = [
     "incidents:update",
     "incidents:delete",
     "incidents:status_update",
+    "incidents:assign",
     "incidents:upvote",
+
+    # Analytics & reporting (dashboards, CSV exports)
+    "analytics:read",
+    "analytics:export",
     "incident_attachments:create",
     "incident_attachments:read",
     "incident_attachments:delete",

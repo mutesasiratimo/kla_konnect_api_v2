@@ -9,6 +9,7 @@ from app.api.v2.endpoints import (
     stages,
     notifications,
     news,
+    socials,
     incidents,
     uploads,
     commute,
@@ -64,6 +65,9 @@ api_router.include_router(payment_integrations.router)
 
 # News / blog
 api_router.include_router(news.router)
+
+# Social cross-posting (news → external channels)
+api_router.include_router(socials.router)
 
 # Incidents (KLA Connect parity)
 api_router.include_router(incidents.router)

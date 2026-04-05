@@ -65,6 +65,10 @@ class Settings(BaseSettings):
     # Optional: require this value in X-Zabure-Webhook-Secret or Authorization: Bearer … on POST …/zabure/webhook
     ZABURE_WEBHOOK_SECRET: str = ""
 
+    # Social cross-posting (news → external channels; see app/services/socials.py)
+    SOCIALS_AUTO_PUBLISH_ON_NEWS: bool = False
+    """When True, publishing a news article also posts to channels with auto_publish_on_news."""
+
     # Incidents module
     INCIDENTS_REQUIRE_AUTH_FOR_READ: bool = False
     """If True, GET incident/category list/detail requires Bearer token."""

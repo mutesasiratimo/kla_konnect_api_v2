@@ -32,7 +32,7 @@ from app.models.revenue import (
     revenue_subscriptions_table,
     revenue_stream_operators_table,
 )
-from app.models.user import users_table, roles_table, user_roles_table
+from app.models.user import UserRead, users_table, roles_table, user_roles_table
 from app.models.wallet import wallets_table
 from app.models.pagination import PaginatedResponse, build_paginated_response
 from app.models.subscription_package import subscription_packages_table
@@ -509,6 +509,52 @@ def _stream_row_to_read(row: dict) -> RevenueStreamRead:
     return RevenueStreamRead(**{k: row[k] for k in row.keys() if k in allowed})
 
 
+def _user_row_to_read_for_stream(row: dict) -> UserRead:
+    allowed = set(UserRead.model_fields)
+    return UserRead(**{k: row[k] for k in row.keys() if k in allowed})
+
+
+async def _streams_with_owner_operator(rows: list) -> List[RevenueStreamRead]:
+    """Attach owner and primary_operator UserRead objects (batch fetch)."""
+    if not rows:
+        return []
+    user_ids: set[str] = set()
+    for row in rows:
+        d = dict(row)
+        if d.get("owner_id"):
+            user_ids.add(str(d["owner_id"]))
+        if d.get("primary_operator_id"):
+            user_ids.add(str(d["primary_operator_id"]))
+    umap: dict[str, UserRead] = {}
+    if user_ids:
+        urows = await database.fetch_all(
+            users_table.select().where(
+                sa.and_(users_table.c.id.in_(user_ids), users_table.c.datedeleted.is_(None))
+            )
+        )
+        umap = {str(u["id"]): _user_row_to_read_for_stream(dict(u)) for u in urows}
+    out: List[RevenueStreamRead] = []
+    for row in rows:
+        d = dict(row)
+        base = _stream_row_to_read(d)
+        out.append(
+            base.model_copy(
+                update={
+                    "owner": umap.get(str(d["owner_id"])) if d.get("owner_id") else None,
+                    "primary_operator": umap.get(str(d["primary_operator_id"]))
+                    if d.get("primary_operator_id")
+                    else None,
+                }
+            )
+        )
+    return out
+
+
+async def _single_stream_with_people(row: dict) -> RevenueStreamRead:
+    items = await _streams_with_owner_operator([row])
+    return items[0]
+
+
 def _normalize(s: str | None) -> str:
     return (s or "").strip().lower()
 
@@ -766,7 +812,7 @@ async def create_stream(payload: RevenueStreamCreate) -> RevenueStreamRead:
     )
     if not row:
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Stream not created.")
-    return _stream_row_to_read(dict(row))
+    return await _single_stream_with_people(dict(row))
 
 
 @router.post(
@@ -875,7 +921,7 @@ async def onboard_revenue_stream(payload: RevenueStreamOnboardRequest) -> Revenu
     )
     if not row:
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Stream not created.")
-    return _stream_row_to_read(dict(row))
+    return await _single_stream_with_people(dict(row))
 
 
 @router.get("/streams", response_model=List[RevenueStreamRead])
@@ -883,7 +929,7 @@ async def list_streams() -> List[RevenueStreamRead]:
     rows = await database.fetch_all(
         revenue_streams_table.select().where(revenue_streams_table.c.datedeleted.is_(None))
     )
-    return [_stream_row_to_read(dict(row)) for row in rows]
+    return await _streams_with_owner_operator(list(rows))
 
 
 @router.get("/streams/paginated", response_model=PaginatedResponse[RevenueStreamRead])
@@ -904,8 +950,21 @@ async def list_streams_paginated(
         .limit(size)
         .offset(offset)
     )
-    items = [_stream_row_to_read(dict(row)) for row in rows]
+    items = await _streams_with_owner_operator(list(rows))
     return build_paginated_response(items=items, total=total, page=page, size=size)
+
+
+@router.get("/streams/{stream_id}", response_model=RevenueStreamRead)
+async def get_stream_by_id(stream_id: str) -> RevenueStreamRead:
+    """Return one revenue stream (vehicle) with owner and primary_operator populated when present."""
+    row = await database.fetch_one(
+        revenue_streams_table.select().where(
+            sa.and_(revenue_streams_table.c.id == stream_id, revenue_streams_table.c.datedeleted.is_(None))
+        )
+    )
+    if not row:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Stream not found.")
+    return await _single_stream_with_people(dict(row))
 
 
 @router.post(

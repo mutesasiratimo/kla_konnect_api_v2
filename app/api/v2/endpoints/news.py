@@ -3,7 +3,7 @@ import logging
 from typing import List, Optional
 
 import sqlalchemy as sa
-from fastapi import APIRouter, HTTPException, Query, status
+from fastapi import APIRouter, BackgroundTasks, HTTPException, Query, status
 
 from app.core.datetime_utils import to_utc_naive, utc_now
 from app.db.database import database, engine, metadata
@@ -20,6 +20,7 @@ from app.models.news import (
 from app.models.pagination import PaginatedResponse, build_paginated_response
 from app.models.user import users_table
 from app.services.notifications import send_fcm_v1_to_topic
+from app.services.socials import publish_article_to_auto_channels
 
 
 metadata.create_all(bind=engine)
@@ -154,7 +155,10 @@ async def delete_news_category(category_id: str, hard: bool = False) -> None:
 
 
 @router.post("/articles", response_model=NewsArticleRead, status_code=status.HTTP_201_CREATED)
-async def create_news_article(payload: NewsArticleCreate) -> NewsArticleRead:
+async def create_news_article(
+    payload: NewsArticleCreate,
+    background_tasks: BackgroundTasks,
+) -> NewsArticleRead:
     category = await database.fetch_one(
         news_categories_table.select().where(
             sa.and_(
@@ -220,6 +224,9 @@ async def create_news_article(payload: NewsArticleCreate) -> NewsArticleRead:
                 logger.warning("FCM topic news-alerts publish failed (article_id=%s)", article.id)
     except Exception as e:
         logger.warning("FCM topic news-alerts publish error: %s", e)
+
+    if int(article.status) == 1:
+        background_tasks.add_task(publish_article_to_auto_channels, article.id)
 
     return article
 
@@ -299,7 +306,11 @@ async def get_news_article(article_id: str) -> NewsArticleRead:
 
 
 @router.patch("/articles/{article_id}", response_model=NewsArticleRead)
-async def update_news_article(article_id: str, payload: NewsArticleUpdate) -> NewsArticleRead:
+async def update_news_article(
+    article_id: str,
+    payload: NewsArticleUpdate,
+    background_tasks: BackgroundTasks,
+) -> NewsArticleRead:
     row = await database.fetch_one(
         news_articles_table.select().where(
             sa.and_(
@@ -329,10 +340,10 @@ async def update_news_article(article_id: str, payload: NewsArticleUpdate) -> Ne
     if not updated:
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Article not updated.")
     article = _article_row_to_read(dict(updated))
+    new_status = int(article.status) if article.status is not None else 0
 
     # Broadcast to topic when it transitions into "published" (=1).
     try:
-        new_status = int(article.status) if article.status is not None else 0
         if new_status == 1 and prev_status != 1:
             # Best-effort category name; article already has category_id.
             cat = await database.fetch_one(news_categories_table.select().where(news_categories_table.c.id == article.category_id))
@@ -356,6 +367,9 @@ async def update_news_article(article_id: str, payload: NewsArticleUpdate) -> Ne
                 logger.warning("FCM topic news-alerts publish failed (article_id=%s)", article.id)
     except Exception as e:
         logger.warning("FCM topic news-alerts publish error: %s", e)
+
+    if new_status == 1 and prev_status != 1:
+        background_tasks.add_task(publish_article_to_auto_channels, article.id)
 
     return article
 
