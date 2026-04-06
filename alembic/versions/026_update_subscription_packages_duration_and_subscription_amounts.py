@@ -21,9 +21,20 @@ def upgrade() -> None:
     op.execute(
         sa.text(
             """
-            ALTER TABLE subscription_packages
-            ALTER COLUMN duration TYPE VARCHAR
-            USING duration::text
+            DO $$
+            BEGIN
+                IF EXISTS (
+                    SELECT 1 FROM information_schema.columns
+                    WHERE table_schema = 'public'
+                      AND table_name = 'subscription_packages'
+                      AND column_name = 'duration'
+                      AND udt_name NOT IN ('varchar', 'text', 'bpchar')
+                ) THEN
+                    ALTER TABLE subscription_packages
+                    ALTER COLUMN duration TYPE VARCHAR
+                    USING duration::text;
+                END IF;
+            END $$;
             """
         )
     )

@@ -72,6 +72,8 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    op.drop_column("revenue_streams", "subcategory_id")
-    op.drop_table("revenue_subcategories")
+    op.execute(
+        sa.text("ALTER TABLE revenue_streams DROP COLUMN IF EXISTS subcategory_id")
+    )
+    op.execute(sa.text("DROP TABLE IF EXISTS revenue_subcategories"))
     op.execute(sa.text("DELETE FROM revenue_categories WHERE code = 'TRANSPORT'"))

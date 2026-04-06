@@ -70,7 +70,6 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    # Drop in reverse order (no-op if column missing)
     for col in (
         "type", "purpose", "stage_id", "division_id", "address_long", "address_lat",
         "model", "engine_no", "engine_hp", "logbook_no", "color", "permit_no",
@@ -82,4 +81,6 @@ def downgrade() -> None:
         "revenue_activity", "next_renewal_date", "last_renewal_date", "last_payment_date",
         "tariff_amount", "tariff_frequency", "category_subtype_id",
     ):
-        op.drop_column("revenue_streams", col)
+        op.execute(
+            sa.text(f"ALTER TABLE revenue_streams DROP COLUMN IF EXISTS {col}")
+        )

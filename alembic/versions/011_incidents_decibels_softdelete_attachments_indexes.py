@@ -83,7 +83,7 @@ def downgrade() -> None:
     op.execute(sa.text("DROP INDEX IF EXISTS idx_incidents_category_date"))
     op.execute(sa.text("DROP INDEX IF EXISTS idx_incidents_status_date"))
     op.execute(sa.text("DROP INDEX IF EXISTS uq_incidents_client_request_id"))
-    op.drop_table("incident_attachments")
+    op.execute(sa.text("DROP TABLE IF EXISTS incident_attachments"))
     op.execute(sa.text("ALTER TABLE incidents DROP COLUMN IF EXISTS client_request_id"))
     op.execute(sa.text("ALTER TABLE incidents DROP COLUMN IF EXISTS datedeleted"))
     op.execute(sa.text("ALTER TABLE incidents DROP COLUMN IF EXISTS decibels"))

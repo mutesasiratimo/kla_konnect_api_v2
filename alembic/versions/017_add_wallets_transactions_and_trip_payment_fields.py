@@ -18,11 +18,21 @@ depends_on: Union[str, Sequence[str], None] = None
 
 
 def upgrade() -> None:
-    with op.batch_alter_table("trips") as batch_op:
-        batch_op.add_column(sa.Column("estimate_cost", sa.Numeric(precision=12, scale=2), nullable=True))
-        batch_op.add_column(sa.Column("payment_method", sa.String(length=30), nullable=True))
+    op.execute(
+        sa.text(
+            "ALTER TABLE trips ADD COLUMN IF NOT EXISTS estimate_cost NUMERIC(12,2)"
+        )
+    )
+    op.execute(
+        sa.text("ALTER TABLE trips ADD COLUMN IF NOT EXISTS payment_method VARCHAR(30)")
+    )
 
-    op.create_table(
+    bind = op.get_bind()
+    insp = sa.inspect(bind)
+    tables = set(insp.get_table_names())
+
+    if "wallets" not in tables:
+        op.create_table(
         "wallets",
         sa.Column("id", sa.String(), nullable=False),
         sa.Column("user_id", sa.String(), nullable=False),
@@ -38,9 +48,12 @@ def upgrade() -> None:
         sa.PrimaryKeyConstraint("id"),
         sa.UniqueConstraint("user_id"),
     )
-    op.create_index("ix_wallets_user_id", "wallets", ["user_id"])
+    op.execute(
+        sa.text("CREATE INDEX IF NOT EXISTS ix_wallets_user_id ON wallets (user_id)")
+    )
 
-    op.create_table(
+    if "transactions" not in tables:
+        op.create_table(
         "transactions",
         sa.Column("id", sa.String(), nullable=False),
         sa.Column("wallet_id", sa.String(), nullable=True),
@@ -64,20 +77,31 @@ def upgrade() -> None:
         sa.PrimaryKeyConstraint("id"),
         sa.UniqueConstraint("reference"),
     )
-    op.create_index("ix_transactions_wallet_id", "transactions", ["wallet_id"])
-    op.create_index("ix_transactions_user_id", "transactions", ["user_id"])
-    op.create_index("ix_transactions_trip_id", "transactions", ["trip_id"])
+    op.execute(
+        sa.text(
+            "CREATE INDEX IF NOT EXISTS ix_transactions_wallet_id ON transactions (wallet_id)"
+        )
+    )
+    op.execute(
+        sa.text(
+            "CREATE INDEX IF NOT EXISTS ix_transactions_user_id ON transactions (user_id)"
+        )
+    )
+    op.execute(
+        sa.text(
+            "CREATE INDEX IF NOT EXISTS ix_transactions_trip_id ON transactions (trip_id)"
+        )
+    )
 
 
 def downgrade() -> None:
-    op.drop_index("ix_transactions_trip_id", table_name="transactions")
-    op.drop_index("ix_transactions_user_id", table_name="transactions")
-    op.drop_index("ix_transactions_wallet_id", table_name="transactions")
-    op.drop_table("transactions")
+    op.execute(sa.text("DROP INDEX IF EXISTS ix_transactions_trip_id"))
+    op.execute(sa.text("DROP INDEX IF EXISTS ix_transactions_user_id"))
+    op.execute(sa.text("DROP INDEX IF EXISTS ix_transactions_wallet_id"))
+    op.execute(sa.text("DROP TABLE IF EXISTS transactions"))
 
-    op.drop_index("ix_wallets_user_id", table_name="wallets")
-    op.drop_table("wallets")
+    op.execute(sa.text("DROP INDEX IF EXISTS ix_wallets_user_id"))
+    op.execute(sa.text("DROP TABLE IF EXISTS wallets"))
 
-    with op.batch_alter_table("trips") as batch_op:
-        batch_op.drop_column("payment_method")
-        batch_op.drop_column("estimate_cost")
+    op.execute(sa.text("ALTER TABLE trips DROP COLUMN IF EXISTS payment_method"))
+    op.execute(sa.text("ALTER TABLE trips DROP COLUMN IF EXISTS estimate_cost"))

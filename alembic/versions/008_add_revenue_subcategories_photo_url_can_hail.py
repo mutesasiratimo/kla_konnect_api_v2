@@ -25,6 +25,10 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    op.drop_column("revenue_subcategories", "can_hail")
-    op.drop_column("revenue_subcategories", "photo_url")
+    op.execute(
+        sa.text("ALTER TABLE revenue_subcategories DROP COLUMN IF EXISTS can_hail")
+    )
+    op.execute(
+        sa.text("ALTER TABLE revenue_subcategories DROP COLUMN IF EXISTS photo_url")
+    )
 

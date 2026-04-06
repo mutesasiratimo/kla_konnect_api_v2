@@ -41,4 +41,11 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    op.drop_column("incidents", "assigned_role_id")
+    op.execute(
+        sa.text(
+            "ALTER TABLE incidents DROP CONSTRAINT IF EXISTS incidents_assigned_role_id_fkey"
+        )
+    )
+    op.execute(
+        sa.text("ALTER TABLE incidents DROP COLUMN IF EXISTS assigned_role_id")
+    )

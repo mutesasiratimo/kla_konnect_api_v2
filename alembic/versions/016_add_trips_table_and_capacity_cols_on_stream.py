@@ -19,30 +19,21 @@ depends_on: Union[str, Sequence[str], None] = None
 # ── Upgrade ───────────────────────────────────────────────────────────────────
 
 def upgrade() -> None:
-
-    # ── 1. Add capacity columns to revenue_streams ────────────────────────────
-    op.add_column(
-        'revenue_streams',
-        sa.Column(
-            'capacity',
-            sa.Integer(),
-            nullable=True,
-            comment='Total seats on this vehicle',
-        ),
+    op.execute(
+        sa.text("ALTER TABLE revenue_streams ADD COLUMN IF NOT EXISTS capacity INTEGER")
     )
-    op.add_column(
-        'revenue_streams',
-        sa.Column(
-            'reserved_buffer',
-            sa.Integer(),
-            nullable=True,
-            server_default='0',
-            comment='Seats held back by operator',
-        ),
+    op.execute(
+        sa.text(
+            "ALTER TABLE revenue_streams ADD COLUMN IF NOT EXISTS reserved_buffer INTEGER DEFAULT 0"
+        )
     )
 
-    # ── 2. Create trips table ─────────────────────────────────────────────────
-    op.create_table(
+    bind = op.get_bind()
+    insp = sa.inspect(bind)
+    tables = set(insp.get_table_names())
+
+    if "trips" not in tables:
+        op.create_table(
         'trips',
 
         sa.Column('id', sa.String(), nullable=False),
@@ -127,19 +118,21 @@ def upgrade() -> None:
         ),
     )
 
-    # Trips indexes
-    op.create_index('ix_trips_user_id', 'trips', ['user_id'])
-    op.create_index('ix_trips_stream_id', 'trips', ['stream_id'])
-    op.create_index('ix_trips_operator_id', 'trips', ['operator_id'])
-    op.create_index('ix_trips_revenue_subcategory_id', 'trips', ['revenue_subcategory_id'])
-    op.create_index('ix_trips_starttime', 'trips', ['starttime'])
-    op.create_index('ix_trips_status', 'trips', ['status'])
-    op.create_index('ix_trips_user_status', 'trips', ['user_id', 'status'])
-    op.create_index('ix_trips_stream_starttime', 'trips', ['stream_id', 'starttime'])
-    op.create_index('ix_trips_operator_status', 'trips', ['operator_id', 'status'])
+    for idx_sql in (
+        "CREATE INDEX IF NOT EXISTS ix_trips_user_id ON trips (user_id)",
+        "CREATE INDEX IF NOT EXISTS ix_trips_stream_id ON trips (stream_id)",
+        "CREATE INDEX IF NOT EXISTS ix_trips_operator_id ON trips (operator_id)",
+        "CREATE INDEX IF NOT EXISTS ix_trips_revenue_subcategory_id ON trips (revenue_subcategory_id)",
+        "CREATE INDEX IF NOT EXISTS ix_trips_starttime ON trips (starttime)",
+        "CREATE INDEX IF NOT EXISTS ix_trips_status ON trips (status)",
+        "CREATE INDEX IF NOT EXISTS ix_trips_user_status ON trips (user_id, status)",
+        "CREATE INDEX IF NOT EXISTS ix_trips_stream_starttime ON trips (stream_id, starttime)",
+        "CREATE INDEX IF NOT EXISTS ix_trips_operator_status ON trips (operator_id, status)",
+    ):
+        op.execute(sa.text(idx_sql))
 
-    # ── 3. Create trip_seats table ────────────────────────────────────────────
-    op.create_table(
+    if "trip_seats" not in tables:
+        op.create_table(
         'trip_seats',
 
         sa.Column('id', sa.String(), nullable=False),
@@ -176,34 +169,40 @@ def upgrade() -> None:
         ),
     )
 
-    # Trip seats indexes
-    op.create_index('ix_trip_seats_trip_id', 'trip_seats', ['trip_id'])
-    op.create_index('ix_trip_seats_passenger_id', 'trip_seats', ['passenger_id'])
-    op.create_index('ix_trip_seats_status', 'trip_seats', ['status'])
+    for idx_sql in (
+        "CREATE INDEX IF NOT EXISTS ix_trip_seats_trip_id ON trip_seats (trip_id)",
+        "CREATE INDEX IF NOT EXISTS ix_trip_seats_passenger_id ON trip_seats (passenger_id)",
+        "CREATE INDEX IF NOT EXISTS ix_trip_seats_status ON trip_seats (status)",
+    ):
+        op.execute(sa.text(idx_sql))
 
 
 # ── Downgrade ─────────────────────────────────────────────────────────────────
 
 def downgrade() -> None:
+    for name in (
+        "ix_trip_seats_status",
+        "ix_trip_seats_passenger_id",
+        "ix_trip_seats_trip_id",
+    ):
+        op.execute(sa.text(f"DROP INDEX IF EXISTS {name}"))
+    op.execute(sa.text("DROP TABLE IF EXISTS trip_seats"))
 
-    # Drop trip_seats first (child table)
-    op.drop_index('ix_trip_seats_status', table_name='trip_seats')
-    op.drop_index('ix_trip_seats_passenger_id', table_name='trip_seats')
-    op.drop_index('ix_trip_seats_trip_id', table_name='trip_seats')
-    op.drop_table('trip_seats')
+    for name in (
+        "ix_trips_operator_status",
+        "ix_trips_stream_starttime",
+        "ix_trips_user_status",
+        "ix_trips_status",
+        "ix_trips_starttime",
+        "ix_trips_revenue_subcategory_id",
+        "ix_trips_operator_id",
+        "ix_trips_stream_id",
+        "ix_trips_user_id",
+    ):
+        op.execute(sa.text(f"DROP INDEX IF EXISTS {name}"))
+    op.execute(sa.text("DROP TABLE IF EXISTS trips"))
 
-    # Drop trips
-    op.drop_index('ix_trips_operator_status', table_name='trips')
-    op.drop_index('ix_trips_stream_starttime', table_name='trips')
-    op.drop_index('ix_trips_user_status', table_name='trips')
-    op.drop_index('ix_trips_status', table_name='trips')
-    op.drop_index('ix_trips_starttime', table_name='trips')
-    op.drop_index('ix_trips_revenue_subcategory_id', table_name='trips')
-    op.drop_index('ix_trips_operator_id', table_name='trips')
-    op.drop_index('ix_trips_stream_id', table_name='trips')
-    op.drop_index('ix_trips_user_id', table_name='trips')
-    op.drop_table('trips')
-
-    # Remove capacity columns from revenue_streams
-    op.drop_column('revenue_streams', 'reserved_buffer')
-    op.drop_column('revenue_streams', 'capacity')
+    op.execute(
+        sa.text("ALTER TABLE revenue_streams DROP COLUMN IF EXISTS reserved_buffer")
+    )
+    op.execute(sa.text("ALTER TABLE revenue_streams DROP COLUMN IF EXISTS capacity"))

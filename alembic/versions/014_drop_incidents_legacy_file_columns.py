@@ -20,13 +20,12 @@ _LEGACY_FILES = ("file1", "file2", "file3", "file4", "file5")
 
 
 def upgrade() -> None:
-    # batch_alter_table: correct for SQLite (table rebuild); fine on Postgres too.
-    with op.batch_alter_table("incidents") as batch_op:
-        for col in _LEGACY_FILES:
-            batch_op.drop_column(col)
+    for col in _LEGACY_FILES:
+        op.execute(sa.text(f"ALTER TABLE incidents DROP COLUMN IF EXISTS {col}"))
 
 
 def downgrade() -> None:
-    with op.batch_alter_table("incidents") as batch_op:
-        for col in _LEGACY_FILES:
-            batch_op.add_column(sa.Column(col, sa.Text(), nullable=True))
+    for col in _LEGACY_FILES:
+        op.execute(
+            sa.text(f"ALTER TABLE incidents ADD COLUMN IF NOT EXISTS {col} TEXT")
+        )

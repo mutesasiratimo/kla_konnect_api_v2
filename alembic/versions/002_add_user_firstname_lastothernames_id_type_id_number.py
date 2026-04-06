@@ -18,18 +18,20 @@ depends_on: Union[str, Sequence[str], None] = None
 
 
 def upgrade() -> None:
-    op.add_column("users", sa.Column("firstname", sa.String(), nullable=True))
-    op.add_column("users", sa.Column("lastothernames", sa.String(), nullable=True))
-    op.add_column("users", sa.Column("id_type", sa.String(), nullable=True))
-    op.add_column("users", sa.Column("id_number", sa.String(), nullable=True))
-    op.add_column("users", sa.Column("fcm_token", sa.String(), nullable=True))
-    op.create_index(op.f("ix_users_id_number"), "users", ["id_number"], unique=False)
+    op.execute(sa.text("ALTER TABLE users ADD COLUMN IF NOT EXISTS firstname VARCHAR"))
+    op.execute(sa.text("ALTER TABLE users ADD COLUMN IF NOT EXISTS lastothernames VARCHAR"))
+    op.execute(sa.text("ALTER TABLE users ADD COLUMN IF NOT EXISTS id_type VARCHAR"))
+    op.execute(sa.text("ALTER TABLE users ADD COLUMN IF NOT EXISTS id_number VARCHAR"))
+    op.execute(sa.text("ALTER TABLE users ADD COLUMN IF NOT EXISTS fcm_token VARCHAR"))
+    op.execute(
+        sa.text("CREATE INDEX IF NOT EXISTS ix_users_id_number ON users (id_number)")
+    )
 
 
 def downgrade() -> None:
-    op.drop_index(op.f("ix_users_id_number"), table_name="users")
-    op.drop_column("users", "fcm_token")
-    op.drop_column("users", "id_number")
-    op.drop_column("users", "id_type")
-    op.drop_column("users", "lastothernames")
-    op.drop_column("users", "firstname")
+    op.execute(sa.text("DROP INDEX IF EXISTS ix_users_id_number"))
+    op.execute(sa.text("ALTER TABLE users DROP COLUMN IF EXISTS fcm_token"))
+    op.execute(sa.text("ALTER TABLE users DROP COLUMN IF EXISTS id_number"))
+    op.execute(sa.text("ALTER TABLE users DROP COLUMN IF EXISTS id_type"))
+    op.execute(sa.text("ALTER TABLE users DROP COLUMN IF EXISTS lastothernames"))
+    op.execute(sa.text("ALTER TABLE users DROP COLUMN IF EXISTS firstname"))

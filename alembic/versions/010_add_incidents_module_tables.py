@@ -75,5 +75,5 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    op.drop_table("incidents")
-    op.drop_table("incident_categories")
+    op.execute(sa.text("DROP TABLE IF EXISTS incidents"))
+    op.execute(sa.text("DROP TABLE IF EXISTS incident_categories"))

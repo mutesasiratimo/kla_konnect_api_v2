@@ -23,8 +23,7 @@ def upgrade() -> None:
     # Prefer existing enddate; fall back to legacy expiry where enddate was null.
     op.execute(sa.text("UPDATE incidents SET enddate = COALESCE(enddate, expiry)"))
     op.execute(sa.text("DROP INDEX IF EXISTS idx_incidents_expiry_active"))
-    with op.batch_alter_table("incidents") as batch_op:
-        batch_op.drop_column("expiry")
+    op.execute(sa.text("ALTER TABLE incidents DROP COLUMN IF EXISTS expiry"))
     op.execute(
         sa.text(
             "CREATE INDEX IF NOT EXISTS idx_incidents_enddate_active ON incidents(enddate) WHERE enddate IS NOT NULL"
@@ -34,8 +33,11 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     op.execute(sa.text("DROP INDEX IF EXISTS idx_incidents_enddate_active"))
-    with op.batch_alter_table("incidents") as batch_op:
-        batch_op.add_column(sa.Column("expiry", sa.DateTime(), nullable=True))
+    op.execute(
+        sa.text(
+            "ALTER TABLE incidents ADD COLUMN IF NOT EXISTS expiry TIMESTAMP WITHOUT TIME ZONE"
+        )
+    )
     op.execute(sa.text("UPDATE incidents SET expiry = enddate"))
     op.execute(
         sa.text(

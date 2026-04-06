@@ -18,11 +18,14 @@ depends_on: Union[str, Sequence[str], None] = None
 
 
 def upgrade() -> None:
-    op.add_column(
-        "revenue_streams",
-        sa.Column("reg_reference_no", sa.String(), nullable=True),
+    op.execute(
+        sa.text(
+            "ALTER TABLE revenue_streams ADD COLUMN IF NOT EXISTS reg_reference_no VARCHAR"
+        )
     )
 
 
 def downgrade() -> None:
-    op.drop_column("revenue_streams", "reg_reference_no")
+    op.execute(
+        sa.text("ALTER TABLE revenue_streams DROP COLUMN IF EXISTS reg_reference_no")
+    )

@@ -69,20 +69,27 @@ def upgrade() -> None:
                 "incident_id", "user_id", name="uq_incident_reactions_incident_user"
             ),
         )
-        op.create_index(
-            "ix_incident_reactions_incident_id", "incident_reactions", ["incident_id"]
+
+    op.execute(
+        sa.text(
+            "CREATE INDEX IF NOT EXISTS ix_incident_reactions_incident_id "
+            "ON incident_reactions (incident_id)"
         )
-        op.create_index(
-            "ix_incident_reactions_user_id", "incident_reactions", ["user_id"]
+    )
+    op.execute(
+        sa.text(
+            "CREATE INDEX IF NOT EXISTS ix_incident_reactions_user_id "
+            "ON incident_reactions (user_id)"
         )
+    )
 
 
 def downgrade() -> None:
-    op.drop_index("ix_incident_reactions_user_id", table_name="incident_reactions")
-    op.drop_index("ix_incident_reactions_incident_id", table_name="incident_reactions")
-    op.drop_table("incident_reactions")
+    op.execute(sa.text("DROP INDEX IF EXISTS ix_incident_reactions_user_id"))
+    op.execute(sa.text("DROP INDEX IF EXISTS ix_incident_reactions_incident_id"))
+    op.execute(sa.text("DROP TABLE IF EXISTS incident_reactions"))
 
-    op.drop_column("incidents", "views_count")
-    op.drop_column("incidents", "dislikes_count")
-    op.drop_column("incidents", "likes_count")
+    op.execute(sa.text("ALTER TABLE incidents DROP COLUMN IF EXISTS views_count"))
+    op.execute(sa.text("ALTER TABLE incidents DROP COLUMN IF EXISTS dislikes_count"))
+    op.execute(sa.text("ALTER TABLE incidents DROP COLUMN IF EXISTS likes_count"))
 

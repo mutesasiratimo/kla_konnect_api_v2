@@ -28,6 +28,8 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     for col in reversed(LOCATION_COLS):
-        op.drop_column("revenue_streams", col)
+        op.execute(
+            sa.text(f"ALTER TABLE revenue_streams DROP COLUMN IF EXISTS {col}")
+        )
     for col in reversed(LOCATION_COLS):
-        op.drop_column("users", col)
+        op.execute(sa.text(f"ALTER TABLE users DROP COLUMN IF EXISTS {col}"))

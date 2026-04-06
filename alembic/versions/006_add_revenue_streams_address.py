@@ -24,4 +24,4 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    op.drop_column("revenue_streams", "address")
+    op.execute(sa.text("ALTER TABLE revenue_streams DROP COLUMN IF EXISTS address"))
