@@ -16,7 +16,7 @@ from app.auth.security import (
     verify_password,
     decode_token,
 )
-from app.core.datetime_utils import to_utc_aware, to_utc_naive, utc_now
+from app.core.datetime_utils import is_before_utc_now, to_utc_aware, to_utc_naive, utc_now
 from app.db.database import database, metadata, engine
 from app.models.user import (
     roles_table,
@@ -215,7 +215,7 @@ async def verify_registration(payload: RegistrationVerifyRequest) -> LoginRespon
     if not user["tfa_code_hash"] or not user["tfa_expires_at"]:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="No active verification code.")
 
-    if to_utc_aware(user["tfa_expires_at"]) < utc_now():
+    if is_before_utc_now(user["tfa_expires_at"]):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Verification code has expired.")
 
     if _hash_code(payload.code) != user["tfa_code_hash"]:
@@ -371,7 +371,7 @@ async def reset_password(payload: ResetPasswordRequest) -> dict:
     if not user["reset_code_hash"] or not user["reset_expires_at"]:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="No active reset code.")
 
-    if user["reset_expires_at"] < utc_now():
+    if is_before_utc_now(user["reset_expires_at"]):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Reset code has expired.")
 
     if _hash_code(payload.code) != user["reset_code_hash"]:

@@ -15,7 +15,7 @@ from sqlalchemy import desc, func, select
 
 from app.auth.deps import get_current_user_id, get_current_user_id_optional
 from app.core.config import get_settings
-from app.core.datetime_utils import to_utc_aware, to_utc_naive, utc_now
+from app.core.datetime_utils import is_after_utc_now, to_utc_aware, to_utc_naive, utc_now
 from app.core.rate_limit import incident_register_limiter
 from app.db.database import database, engine, metadata
 from app.models.incident import (
@@ -82,8 +82,7 @@ def _row_is_valid_for_listing(row: dict) -> bool:
     end = row.get("enddate")
     if end is None:
         return True
-    end_a = to_utc_aware(end)
-    return end_a > utc_now()
+    return is_after_utc_now(end)
 
 
 def _require_incident_read_auth(viewer_id: Optional[str]) -> None:
