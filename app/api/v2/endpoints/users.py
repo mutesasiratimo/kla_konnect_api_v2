@@ -371,7 +371,8 @@ async def reset_password(payload: ResetPasswordRequest) -> dict:
     if not user["reset_code_hash"] or not user["reset_expires_at"]:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="No active reset code.")
 
-    if is_before_utc_now(user["reset_expires_at"]):
+    # asyncpg/Postgres may yield naive or aware; utc_now() is aware — never compare raw DB value to utc_now().
+    if to_utc_aware(user["reset_expires_at"]) < utc_now():
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Reset code has expired.")
 
     if _hash_code(payload.code) != user["reset_code_hash"]:
