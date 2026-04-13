@@ -36,7 +36,7 @@ data:
   JWT_ALGORITHM: "HS256"
   ACCESS_TOKEN_EXPIRE_MINUTES: "1440"
   # Comma-separated origins (see app/core/config.py).
-  BACKEND_CORS_ORIGINS: "*"
+  BACKEND_CORS_ORIGINS: '["*"]'
   ZABURE_BASE_URL: "https://pay.zabure.com"
   SOCIALS_AUTO_PUBLISH_ON_NEWS: "false"
   INCIDENTS_REQUIRE_AUTH_FOR_READ: "false"

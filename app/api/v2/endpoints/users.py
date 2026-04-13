@@ -35,6 +35,7 @@ from app.models.user import (
     UserUpdate,
     users_table,
 )
+from app.models.incident import incidents_table
 from app.models.wallet import wallets_table
 from app.models.pagination import PaginatedResponse, build_paginated_response
 from app.services.email import (
@@ -444,6 +445,57 @@ async def search_users_live(
     )
     rows = await database.fetch_all(query)
     return [_user_row_to_read(dict(row)) for row in rows]
+
+
+@router.get("/deactivate/{user_id}", response_model=dict)
+async def deactivate_user_and_incidents(user_id: str) -> dict:
+    """
+    Deactivate a user account and soft-deactivate incidents reported by that user.
+
+    Returns 400 (not 404) when the user does not exist.
+    """
+    user = await database.fetch_one(
+        users_table.select().where(
+            sa.and_(users_table.c.id == user_id, users_table.c.datedeleted.is_(None))
+        )
+    )
+    if not user:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="User not found.")
+
+    now = to_utc_naive(utc_now())
+    actor = user["email"] or "system"
+
+    async with database.transaction():
+        await database.execute(
+            users_table.update()
+            .where(users_table.c.id == user_id)
+            .values(
+                is_active=False,
+                dateupdated=now,
+                updatedby=actor,
+            )
+        )
+        incidents_updated = await database.execute(
+            incidents_table.update()
+            .where(
+                sa.and_(
+                    incidents_table.c.createdby == user_id,
+                    incidents_table.c.datedeleted.is_(None),
+                )
+            )
+            .values(
+                status="4",
+                datedeleted=now,
+                dateupdated=now,
+                updatedby=actor,
+            )
+        )
+
+    return {
+        "status": True,
+        "message": "User deactivated successfully.",
+        "incidents_deactivated": int(incidents_updated or 0),
+    }
 
 
 @router.get("/{user_id}", response_model=UserRead)
