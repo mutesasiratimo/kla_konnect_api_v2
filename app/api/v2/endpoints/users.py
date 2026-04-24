@@ -3,12 +3,14 @@ import hashlib
 import random
 import string
 import uuid
+from pathlib import Path
 from typing import List
 
 import sqlalchemy as sa
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
 from fastapi.security import OAuth2PasswordRequestForm
 
+from app.auth.deps import get_current_user_id
 from app.auth.security import (
     create_access_token,
     create_refresh_token,
@@ -49,6 +51,16 @@ from app.services.sms import send_sms
 metadata.create_all(bind=engine)
 
 router = APIRouter(prefix="/users", tags=["users"])
+
+_PROFILE_UPLOAD_ROOT = Path(__file__).resolve().parents[4] / "static" / "uploads" / "image"
+_PROFILE_MAX_BYTES = 5 * 1024 * 1024
+_PROFILE_ALLOWED_CONTENT_TYPES = {
+    "image/jpeg": ".jpg",
+    "image/jpg": ".jpg",
+    "image/png": ".png",
+    "image/webp": ".webp",
+    "image/heic": ".heic",
+}
 
 
 def _generate_tfa_code(length: int = 6) -> str:
@@ -538,6 +550,63 @@ async def update_user(user_id: str, payload: UserUpdate) -> UserRead:
         users_table.update().where(users_table.c.id == user_id).values(**update_data)
     )
     updated = await database.fetch_one(users_table.select().where(users_table.c.id == user_id))
+    return _user_row_to_read(dict(updated))
+
+
+@router.patch("/{user_id}/profile-picture", response_model=UserRead)
+async def update_user_profile_picture(
+    user_id: str,
+    file: UploadFile = File(...),
+    actor_user_id: str = Depends(get_current_user_id),
+) -> UserRead:
+    row = await database.fetch_one(
+        users_table.select().where(
+            sa.and_(users_table.c.id == user_id, users_table.c.datedeleted.is_(None))
+        )
+    )
+    if not row:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found.")
+    if actor_user_id != user_id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You can only update your own profile picture.",
+        )
+    if not file.filename:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="File name is required.")
+
+    content_type = (file.content_type or "").lower()
+    ext = _PROFILE_ALLOWED_CONTENT_TYPES.get(content_type)
+    if ext is None:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Unsupported image type. Allowed: jpg, jpeg, png, webp, heic.",
+        )
+
+    content = await file.read()
+    if not content:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Uploaded image is empty.")
+    if len(content) > _PROFILE_MAX_BYTES:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Image must be 5MB or smaller.")
+
+    _PROFILE_UPLOAD_ROOT.mkdir(parents=True, exist_ok=True)
+    saved_name = f"{uuid.uuid4().hex}{ext}"
+    out_path = _PROFILE_UPLOAD_ROOT / saved_name
+    out_path.write_bytes(content)
+    rel_url = f"/static/uploads/image/{saved_name}"
+
+    now = to_utc_naive(utc_now())
+    await database.execute(
+        users_table.update()
+        .where(users_table.c.id == user_id)
+        .values(
+            photo=rel_url,
+            dateupdated=now,
+            updatedby=(row["email"] or actor_user_id),
+        )
+    )
+    updated = await database.fetch_one(users_table.select().where(users_table.c.id == user_id))
+    if not updated:
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="User update failed.")
     return _user_row_to_read(dict(updated))
 
 

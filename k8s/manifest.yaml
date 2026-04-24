@@ -1,20 +1,4 @@
-# Single-file stack: Namespace, ConfigMap, Secret, Postgres (PVC + Deployment + Service), API Deployment,
-# Service, migrate Job. Optional Ingress: see k8s/README.md.
-#
-# Before first apply:
-#   1. Set DB_PASSWORD in Secret and use the SAME value in DATABASE_URL (postgresql://dmmp_user:<password>@postgres-service:5432/dmmp_v2).
-#   2. Replace other Secret placeholders (or manage secrets out-of-band and delete that doc).
-#   3. Create GHCR pull secret if the image is private:
-#        kubectl create secret docker-registry ghcr-pull-secret \
-#          --namespace=dmmp --docker-server=ghcr.io \
-#          --docker-username=YOUR_GH_USER --docker-password=YOUR_PAT
-#
-# Apply everything:
-#   kubectl apply -f k8s/manifest.yaml
-#
-# Migrations (after Secret + DB exist; Job name is fixed — delete old job if re-running):
-#   kubectl delete job -n dmmp dmmp-api-migrate --ignore-not-found
-#   kubectl apply -f k8s/manifest.yaml  # applies Job section too, or apply a copy with only the Job
+
 ---
 apiVersion: v1
 kind: Namespace
@@ -150,6 +134,18 @@ spec:
       port: 5432
       targetPort: postgres
       protocol: TCP
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: dmmp-uploads-pvc
+  namespace: dmmp
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 10Gi
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -336,6 +332,13 @@ spec:
             limits:
               cpu: "1"
               memory: "1Gi"
+          volumeMounts:
+            - name: uploads-storage 
+              mountPath: /app/static
+      volumes:
+        - name: uploads-storage
+          persistentVolumeClaim:
+            claimName: dmmp-uploads-pvc
 ---
 apiVersion: v1
 kind: Service

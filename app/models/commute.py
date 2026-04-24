@@ -43,7 +43,7 @@ trips_table = sa.Table(
         "revenue_subcategory_id",
         sa.String,
         sa.ForeignKey("revenue_subcategories.id"),
-        nullable=False,
+        nullable=True,
         index=True,
         comment="Must reference a subcategory where can_hail=true",
     ),
@@ -155,7 +155,7 @@ class TripBase(BaseModel):
     # Seats
     seat_count: int = Field(default=1, ge=1)
     # Relations
-    revenue_subcategory_id: str
+    revenue_subcategory_id: Optional[str] = None
     stream_id: Optional[str] = None
     operator_id: Optional[str] = None
     route_chart_id: Optional[str] = None

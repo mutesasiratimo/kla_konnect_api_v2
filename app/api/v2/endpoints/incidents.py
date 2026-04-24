@@ -6,8 +6,10 @@ attachments table, workflow status enum, notifications on status change, decibel
 """
 import datetime as dt
 import logging
+import math
 import uuid
 from typing import Any, Dict, List, Optional
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import sqlalchemy as sa
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
@@ -30,6 +32,7 @@ from app.models.incident import (
     IncidentCategoryUpdate,
     IncidentCreate,
     IncidentDetailRead,
+    IncidentNearMeRead,
     IncidentRead,
     IncidentReactionKind,
     IncidentReactionSetPayload,
@@ -83,6 +86,98 @@ def _row_is_valid_for_listing(row: dict) -> bool:
     if end is None:
         return True
     return is_after_utc_now(end)
+
+
+def _reference_time_from_client(
+    client_time: Optional[dt.datetime],
+    timezone: Optional[str],
+) -> dt.datetime:
+    """
+    Resolve the client's reference "now" as aware UTC datetime.
+    - If client_time has tzinfo, honor it.
+    - If client_time is naive, apply provided IANA timezone.
+    - If no client_time is provided, default to utc_now().
+    """
+    if client_time is None:
+        return utc_now()
+    if client_time.tzinfo is not None:
+        return client_time.astimezone(dt.timezone.utc)
+    if timezone:
+        try:
+            tz = ZoneInfo(timezone)
+        except ZoneInfoNotFoundError:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid timezone.")
+        return client_time.replace(tzinfo=tz).astimezone(dt.timezone.utc)
+    return to_utc_aware(client_time)
+
+
+def _parse_recurrence_timezone(tz_name: str) -> ZoneInfo:
+    try:
+        return ZoneInfo(tz_name)
+    except ZoneInfoNotFoundError:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Invalid recurrence timezone.")
+
+
+def _to_utc_naive_from_local(
+    local_date: dt.date,
+    local_time: dt.time,
+    timezone: ZoneInfo,
+) -> dt.datetime:
+    local_dt = dt.datetime.combine(local_date, local_time)
+    return to_utc_naive(local_dt.replace(tzinfo=timezone).astimezone(dt.timezone.utc))
+
+
+def _build_recurrence_occurrences(
+    *,
+    frequency: str,
+    interval: int,
+    days_of_week: Optional[list[int]],
+    start_date: dt.date,
+    end_date: dt.date,
+    window_start: dt.time,
+    window_end: dt.time,
+    timezone_name: str,
+) -> list[tuple[dt.datetime, dt.datetime]]:
+    if end_date < start_date:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="recurrence.end_date must be >= start_date.")
+    if window_end <= window_start:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="recurrence.window_end must be after window_start.")
+
+    tz = _parse_recurrence_timezone(timezone_name)
+    selected_days = set(days_of_week or [])
+    if frequency == "weekly" and not selected_days:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="recurrence.days_of_week is required for weekly recurrence.")
+    if any((d < 0 or d > 6) for d in selected_days):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="recurrence.days_of_week values must be between 0 and 6.")
+
+    occurrences: list[tuple[dt.datetime, dt.datetime]] = []
+    cursor = start_date
+    max_occurrences = 365
+    while cursor <= end_date:
+        include = False
+        if frequency == "daily":
+            offset_days = (cursor - start_date).days
+            include = (offset_days % interval) == 0
+        elif frequency == "weekly":
+            weeks_since_start = (cursor - start_date).days // 7
+            include = (weeks_since_start % interval) == 0 and cursor.weekday() in selected_days
+        else:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Unsupported recurrence.frequency.")
+
+        if include:
+            start_utc = _to_utc_naive_from_local(cursor, window_start, tz)
+            end_utc = _to_utc_naive_from_local(cursor, window_end, tz)
+            occurrences.append((start_utc, end_utc))
+            if len(occurrences) > max_occurrences:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Recurrence generates too many incidents (max {max_occurrences}).",
+                )
+        cursor += dt.timedelta(days=1)
+
+    if not occurrences:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Recurrence generated no incidents.")
+    return occurrences
 
 
 def _require_incident_read_auth(viewer_id: Optional[str]) -> None:
@@ -573,6 +668,91 @@ async def list_city_alerts_paginated(
     return build_paginated_response(items=items, total=total, page=page, size=size)
 
 
+@router.get("/near-me", response_model=PaginatedResponse[IncidentNearMeRead])
+async def list_incidents_near_me_paginated(
+    lat: float = Query(..., ge=-90, le=90),
+    lng: float = Query(..., ge=-180, le=180),
+    time: Optional[dt.datetime] = Query(
+        None,
+        description="Client local datetime; interpreted with timezone if naive.",
+    ),
+    timezone: Optional[str] = Query(
+        None,
+        description="IANA timezone name used when time has no offset (e.g. Africa/Kampala).",
+    ),
+    radius_m: float = Query(5000, gt=0, le=100000),
+    status_filter: Optional[str] = Query(None, alias="status"),
+    page: int = Query(1, ge=1),
+    size: int = Query(20, ge=1, le=200),
+    viewer: Optional[str] = Depends(get_current_user_id_optional),
+) -> PaginatedResponse[IncidentNearMeRead]:
+    _require_incident_read_auth(viewer)
+
+    reference_aware = _reference_time_from_client(time, timezone)
+    reference_naive = to_utc_naive(reference_aware)
+
+    lat_delta = radius_m / 111320.0
+    cos_lat = max(abs(math.cos(math.radians(lat))), 1e-6)
+    lng_delta = radius_m / (111320.0 * cos_lat)
+
+    conditions = [
+        _not_deleted(),
+        sa.or_(incidents_table.c.startdate.is_(None), incidents_table.c.startdate <= reference_naive),
+        sa.or_(incidents_table.c.enddate.is_(None), incidents_table.c.enddate > reference_naive),
+        incidents_table.c.addresslat.is_not(None),
+        incidents_table.c.addresslong.is_not(None),
+        incidents_table.c.addresslat >= (lat - lat_delta),
+        incidents_table.c.addresslat <= (lat + lat_delta),
+        incidents_table.c.addresslong >= (lng - lng_delta),
+        incidents_table.c.addresslong <= (lng + lng_delta),
+    ]
+    if status_filter is not None:
+        conditions.append(incidents_table.c.status == status_filter)
+
+    rows = await database.fetch_all(
+        incidents_table.select()
+        .where(sa.and_(*conditions))
+        .order_by(desc(incidents_table.c.datecreated))
+    )
+
+    near_items: List[IncidentNearMeRead] = []
+    for r in rows:
+        d = dict(r)
+        distance_meters = haversine_distance_meters(
+            lat,
+            lng,
+            float(d["addresslat"]),
+            float(d["addresslong"]),
+        )
+        if distance_meters > radius_m:
+            continue
+
+        base = _incident_row_to_read(d)
+        near_items.append(
+            IncidentNearMeRead(
+                **base.model_dump(),
+                distance_meters=distance_meters,
+            )
+        )
+
+    near_items.sort(key=lambda item: item.distance_meters)
+    total = len(near_items)
+    offset = (page - 1) * size
+    page_items = near_items[offset: offset + size]
+
+    if page_items:
+        category_ids = list({item.incident_category_id for item in page_items if item.incident_category_id})
+        category_rows = await database.fetch_all(
+            incident_categories_table.select().where(incident_categories_table.c.id.in_(category_ids))
+        )
+        categories_by_id = {str(row["id"]): _category_row_to_read(dict(row)) for row in category_rows}
+        for item in page_items:
+            item.incident_category = categories_by_id.get(item.incident_category_id)
+
+    await _attach_reported_by_to_batch(page_items)
+    return build_paginated_response(items=page_items, total=total, page=page, size=size)
+
+
 @router.get("/user/{user_id}", response_model=List[IncidentRead])
 async def list_incidents_by_user(
     user_id: str,
@@ -774,6 +954,84 @@ async def register_incident(
     if incident_enddate is not None:
         incident_enddate = to_utc_naive(to_utc_aware(incident_enddate))
 
+    # Default status is pending/draft ("0") for normal incidents.
+    # City reports are published immediately ("1").
+    status_val = incident.status.value
+    if bool(incident.iscityreport):
+        status_val = IncidentWorkflowStatus.open.value
+    cause_val = incident.cause
+    fulldisruption_val = incident.fulldisruption
+
+    recurrence = incident.recurrence
+    if recurrence is not None:
+        occurrences = _build_recurrence_occurrences(
+            frequency=recurrence.frequency,
+            interval=recurrence.interval,
+            days_of_week=recurrence.days_of_week,
+            start_date=recurrence.start_date,
+            end_date=recurrence.end_date,
+            window_start=recurrence.window_start,
+            window_end=recurrence.window_end,
+            timezone_name=recurrence.timezone,
+        )
+
+        created_ids: list[str] = []
+        series_id = str(uuid.uuid4())
+        async with database.transaction():
+            for index, (occ_start, occ_end) in enumerate(occurrences):
+                occ_id = str(uuid.uuid4())
+                occ_vals = {
+                    "id": occ_id,
+                    "name": incident.name,
+                    "description": incident.description,
+                    "isemergency": incident.isemergency,
+                    "iscityreport": incident.iscityreport,
+                    "incident_category_id": incident.incident_category_id,
+                    "address": incident.address,
+                    "addresslat": incident.addresslat,
+                    "addresslong": incident.addresslong,
+                    "createdby": user_id,
+                    "datecreated": g_date_naive,
+                    "status": status_val,
+                    "startdate": occ_start,
+                    "enddate": occ_end,
+                    "cause": cause_val,
+                    "fulldisruption": fulldisruption_val,
+                    "decibels": incident.decibels,
+                    "dateupdated": g_date_naive,
+                    "updatedby": user_id,
+                    "upvotes": 0,
+                    "series_id": series_id,
+                    "is_series_master": index == 0,
+                    "recurrence_frequency": recurrence.frequency,
+                    "recurrence_interval": recurrence.interval,
+                    "recurrence_days_of_week": recurrence.days_of_week,
+                    "recurrence_timezone": recurrence.timezone,
+                    "recurrence_start_date": recurrence.start_date,
+                    "recurrence_end_date": recurrence.end_date,
+                    "recurrence_window_start": recurrence.window_start,
+                    "recurrence_window_end": recurrence.window_end,
+                }
+                await database.execute(incidents_table.insert().values(**occ_vals))
+                created_ids.append(occ_id)
+
+        # Return the closest active/next occurrence; fallback to first generated.
+        selected_id = created_ids[0]
+        for occ_id, (occ_start, occ_end) in zip(created_ids, occurrences):
+            if occ_start <= g_date_naive < occ_end:
+                selected_id = occ_id
+                break
+            if occ_start > g_date_naive:
+                selected_id = occ_id
+                break
+
+        row = await database.fetch_one(incidents_table.select().where(incidents_table.c.id == selected_id))
+        if not row:
+            raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Recurring incidents not created.")
+        incident_created = _incident_row_to_read(dict(row))
+        await _attach_reported_by_to_single(incident_created)
+        return incident_created
+
     if incident_startdate is None or incident_enddate is None:
         if bool(cat["doesexpire"]) and cat["hourstoexpire"] is not None:
             if incident_startdate is None:
@@ -790,14 +1048,6 @@ async def register_incident(
         incident_startdate = g_date_naive
 
     new_id = str(uuid.uuid4())
-    # Default status is pending/draft ("0") for normal incidents.
-    # City reports are published immediately ("1").
-    status_val = incident.status.value
-    if bool(incident.iscityreport):
-        status_val = IncidentWorkflowStatus.open.value
-    cause_val = incident.cause
-    fulldisruption_val = incident.fulldisruption
-
     insert_vals = {
         "id": new_id,
         "name": incident.name,
@@ -827,14 +1077,14 @@ async def register_incident(
     row = await database.fetch_one(incidents_table.select().where(incidents_table.c.id == new_id))
     if not row:
         raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="Incident not created.")
-    incident = _incident_row_to_read(dict(row))
-    await _attach_reported_by_to_single(incident)
+    incident_created = _incident_row_to_read(dict(row))
+    await _attach_reported_by_to_single(incident_created)
 
     # Publish city alert to FCM topic when a city report is newly created/opened.
     try:
-        if bool(incident.iscityreport) and str(status_val) == IncidentWorkflowStatus.open.value:
+        if bool(incident_created.iscityreport) and str(status_val) == IncidentWorkflowStatus.open.value:
             category_name = str(cat.get("name") or "City Alerts")
-            address_text = (incident.address or "").strip() or "Location not specified"
+            address_text = (incident_created.address or "").strip() or "Location not specified"
             ok = await send_fcm_v1_to_topic(
                 "city-alerts",
                 title="",
@@ -842,21 +1092,21 @@ async def register_incident(
                 data={
                     "topic": "city-alerts",
                     "type": "city-alert",
-                    "title": f"{category_name}: {incident.name}",
+                    "title": f"{category_name}: {incident_created.name}",
                     "body": f"New incident at {address_text}",
                     "deeplink": "klakonnect://incidents",
-                    "incident_id": incident.id,
+                    "incident_id": incident_created.id,
                     "category_name": category_name,
                     "address": address_text,
                 },
                 include_notification=False,
             )
             if not ok:
-                logger.warning("FCM topic city-alerts publish failed (incident_id=%s)", incident.id)
+                logger.warning("FCM topic city-alerts publish failed (incident_id=%s)", incident_created.id)
     except Exception as e:
         logger.warning("FCM topic city-alerts publish error: %s", e)
 
-    return incident
+    return incident_created
 
 
 async def _fetch_incident_detail(incident_id: str) -> IncidentDetailRead:
@@ -914,17 +1164,35 @@ async def archive_incident(
     prev = await database.fetch_one(incidents_table.select().where(incidents_table.c.id == body.id))
     if not prev:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Incident not found.")
+    prev_d = dict(prev)
     now = utc_now()
+    now_naive = to_utc_naive(now)
     ub = body.updatedby or user_id
     await database.execute(
         incidents_table.update()
         .where(incidents_table.c.id == body.id)
-        .values(status=IncidentWorkflowStatus.archived.value, updatedby=ub, dateupdated=to_utc_naive(now))
+        .values(status=IncidentWorkflowStatus.archived.value, updatedby=ub, dateupdated=now_naive)
     )
+    # For recurring incidents, archive all future occurrences in the same series.
+    series_id = prev_d.get("series_id")
+    if series_id:
+        await database.execute(
+            incidents_table.update()
+            .where(
+                sa.and_(
+                    incidents_table.c.series_id == series_id,
+                    incidents_table.c.id != body.id,
+                    incidents_table.c.startdate.is_not(None),
+                    incidents_table.c.startdate > now_naive,
+                    incidents_table.c.datedeleted.is_(None),
+                )
+            )
+            .values(status=IncidentWorkflowStatus.archived.value, updatedby=ub, dateupdated=now_naive)
+        )
     row = await database.fetch_one(incidents_table.select().where(incidents_table.c.id == body.id))
     assert row
     d = dict(row)
-    await _notify_if_terminal(str(prev["status"]), IncidentWorkflowStatus.archived.value, d)
+    await _notify_if_terminal(str(prev_d["status"]), IncidentWorkflowStatus.archived.value, d)
     incident = _incident_row_to_read(d)
     await _attach_reported_by_to_single(incident)
     return incident
@@ -1356,11 +1624,42 @@ async def delete_incident(
     row = await database.fetch_one(incidents_table.select().where(incidents_table.c.id == incident_id))
     if not row:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Incident not found.")
+    row_d = dict(row)
+    series_id = row_d.get("series_id")
+    now_naive = to_utc_naive(utc_now())
     if hard:
+        if series_id:
+            await database.execute(
+                incidents_table.delete().where(
+                    sa.and_(
+                        incidents_table.c.series_id == series_id,
+                        incidents_table.c.startdate.is_not(None),
+                        incidents_table.c.startdate > now_naive,
+                    )
+                )
+            )
         await database.execute(incident_attachments_table.delete().where(incident_attachments_table.c.incident_id == incident_id))
         await database.execute(incidents_table.delete().where(incidents_table.c.id == incident_id))
         return
     now = utc_now()
+    if series_id:
+        await database.execute(
+            incidents_table.update()
+            .where(
+                sa.and_(
+                    incidents_table.c.series_id == series_id,
+                    incidents_table.c.startdate.is_not(None),
+                    incidents_table.c.startdate > now_naive,
+                    incidents_table.c.datedeleted.is_(None),
+                )
+            )
+            .values(
+                datedeleted=to_utc_naive(now),
+                dateupdated=to_utc_naive(now),
+                updatedby=_user_id,
+                status=IncidentWorkflowStatus.archived.value,
+            )
+        )
     await database.execute(
         incidents_table.update()
         .where(incidents_table.c.id == incident_id)

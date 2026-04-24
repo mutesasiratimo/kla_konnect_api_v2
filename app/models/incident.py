@@ -12,7 +12,7 @@ import datetime as dt
 import math
 import uuid
 from enum import Enum
-from typing import List, Optional
+from typing import List, Literal, Optional
 
 import sqlalchemy as sa
 from pydantic import BaseModel, Field
@@ -107,6 +107,16 @@ incidents_table = sa.Table(
     sa.Column("startdate", sa.DateTime, nullable=True),
     # Valid-until for listings (naive UTC); set from category doesexpire/hourstoexpire or client; NULL = no time limit
     sa.Column("enddate", sa.DateTime, nullable=True),
+    sa.Column("series_id", sa.String, nullable=True, index=True),
+    sa.Column("is_series_master", sa.Boolean, nullable=False, server_default=sa.text("false")),
+    sa.Column("recurrence_frequency", sa.String, nullable=True),
+    sa.Column("recurrence_interval", sa.Integer, nullable=True),
+    sa.Column("recurrence_days_of_week", sa.JSON, nullable=True),
+    sa.Column("recurrence_timezone", sa.String, nullable=True),
+    sa.Column("recurrence_start_date", sa.Date, nullable=True),
+    sa.Column("recurrence_end_date", sa.Date, nullable=True),
+    sa.Column("recurrence_window_start", sa.Time, nullable=True),
+    sa.Column("recurrence_window_end", sa.Time, nullable=True),
     sa.Column("datecreated", sa.DateTime, nullable=False, default=dt.datetime.utcnow),
     sa.Column("createdby", sa.String, sa.ForeignKey("users.id"), nullable=True),
     sa.Column("dateupdated", sa.DateTime, nullable=True),
@@ -259,6 +269,7 @@ class IncidentCreate(IncidentBase):
         default=None,
         description="Deprecated: ignored when JWT is used; reporter is taken from token.",
     )
+    recurrence: Optional["IncidentRecurrenceCreate"] = None
 
 
 class IncidentRead(IncidentBase):
@@ -268,6 +279,16 @@ class IncidentRead(IncidentBase):
     likes_count: int = 0
     dislikes_count: int = 0
     views_count: int = 0
+    series_id: Optional[str] = None
+    is_series_master: bool = False
+    recurrence_frequency: Optional[str] = None
+    recurrence_interval: Optional[int] = None
+    recurrence_days_of_week: Optional[List[int]] = None
+    recurrence_timezone: Optional[str] = None
+    recurrence_start_date: Optional[dt.date] = None
+    recurrence_end_date: Optional[dt.date] = None
+    recurrence_window_start: Optional[dt.time] = None
+    recurrence_window_end: Optional[dt.time] = None
     datecreated: dt.datetime
     createdby: Optional[str] = None
     reported_by: Optional[UserRead] = None
@@ -298,6 +319,22 @@ class IncidentUpdate(BaseModel):
     enddate: Optional[dt.datetime] = None
     assigned_role_id: Optional[str] = None
     updatedby: Optional[str] = None
+
+
+class IncidentRecurrenceCreate(BaseModel):
+    """Simple pre-generated recurrence pattern for city reports/incidents."""
+
+    frequency: Literal["daily", "weekly"] = "daily"
+    interval: int = Field(default=1, ge=1, le=30)
+    days_of_week: Optional[List[int]] = Field(
+        default=None,
+        description="0=Monday ... 6=Sunday. Optional for daily; required for weekly.",
+    )
+    timezone: str = Field(default="UTC", description="IANA timezone, e.g. Africa/Kampala")
+    start_date: dt.date
+    end_date: dt.date
+    window_start: dt.time
+    window_end: dt.time
 
 
 class IncidentReactionSetPayload(BaseModel):
@@ -343,6 +380,16 @@ class IncidentWithCategoryRead(BaseModel):
         from_attributes = True
 
 
+class IncidentNearMeRead(IncidentRead):
+    """Incident payload for near-me endpoint with nested category details."""
+
+    incident_category: Optional[IncidentCategoryRead] = None
+    distance_meters: float
+
+    class Config:
+        from_attributes = True
+
+
 class IncidentAssignRequest(BaseModel):
     """Assign an incident to all users mapped to a role (user_roles and legacy users.role_id)."""
 
@@ -372,6 +419,7 @@ class IncidentCategoryTreeNode(IncidentCategoryRead):
 
 
 IncidentCategoryTreeNode.model_rebuild()
+IncidentCreate.model_rebuild()
 
 
 def haversine_distance_meters(lat1: float, lon1: float, lat2: float, lon2: float) -> float:

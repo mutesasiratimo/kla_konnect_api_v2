@@ -110,8 +110,7 @@ def upgrade() -> None:
             :hashed_password, :role_id, true, true, :fcm_token,
             NOW(), 'alembic_031', NOW(), 'alembic_031'
         )
-        ON CONFLICT (id) DO UPDATE SET
-            email = EXCLUDED.email,
+        ON CONFLICT (email) DO UPDATE SET
             phone = EXCLUDED.phone,
             full_name = EXCLUDED.full_name,
             firstname = EXCLUDED.firstname,
@@ -123,6 +122,7 @@ def upgrade() -> None:
             fcm_token = EXCLUDED.fcm_token,
             dateupdated = NOW(),
             updatedby = 'alembic_031'
+        RETURNING id
         """
     )
 
@@ -151,7 +151,7 @@ def upgrade() -> None:
             fcm = fcm[:2000]
         role_id = _role_for_row(row)
 
-        conn.execute(
+        user_id = conn.execute(
             insert_user,
             {
                 "id": uid,
@@ -164,12 +164,13 @@ def upgrade() -> None:
                 "role_id": role_id,
                 "fcm_token": fcm,
             },
-        )
+        ).scalar()
+        resolved_user_id = str(user_id) if user_id else uid
         conn.execute(
             upsert_role,
             {
                 "id": str(uuid.uuid4()),
-                "user_id": uid,
+                "user_id": resolved_user_id,
                 "role_id": role_id,
             },
         )

@@ -85,7 +85,8 @@ async def create_trip(body: TripCreate) -> TripDetailRead:
     Creates `seat_count` seat rows automatically; pass optional `seats`
     for named/labelled seats.
     """
-    await _validate_can_hail(body.revenue_subcategory_id)
+    if body.revenue_subcategory_id is not None:
+        await _validate_can_hail(body.revenue_subcategory_id)
 
     now = dt.datetime.utcnow()
     trip_id = str(uuid.uuid4())
