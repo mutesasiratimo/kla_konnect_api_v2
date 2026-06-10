@@ -13,10 +13,9 @@ class Settings(BaseSettings):
 
     # Core metadata
     ENVIRONMENT: str | None = None
-    PROJECT_NAME: str = "Digital Mobility Management Platform API v2"
+    PROJECT_NAME: str = "Kla Konnect API v2"
     PROJECT_DESCRIPTION: str = (
-        "A revised FastAPI implementation for registering automobiles operating in "
-        "the city, their riders and owners, and for managing trips and subscriptions."
+        "FastAPI service for Kla Konnect: civic incidents, news, trips, users, and related features."
     )
     API_PREFIX: str = "/api/v2"
 
@@ -58,12 +57,6 @@ class Settings(BaseSettings):
 
     # Web app base URL for email CTAs (e.g. https://app.example.com — no trailing slash)
     FRONTEND_APP_URL: str | None = None
-
-    # Zabure Pay (mobile money collect/send; see app/services/zabure_pay.py)
-    ZABURE_BASE_URL: str = "https://pay.zabure.com"
-    ZABURE_API_KEY: str = ""
-    # Optional: require this value in X-Zabure-Webhook-Secret or Authorization: Bearer … on POST …/zabure/webhook
-    ZABURE_WEBHOOK_SECRET: str = ""
 
     # Social cross-posting (news → external channels; see app/services/socials.py)
     SOCIALS_AUTO_PUBLISH_ON_NEWS: bool = False

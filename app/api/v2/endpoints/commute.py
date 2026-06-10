@@ -7,8 +7,8 @@ from fastapi import APIRouter, HTTPException, Query
 
 from app.db.database import database
 from app.core.datetime_utils import to_utc_aware, to_utc_naive
-from app.models.user import users_table
-from app.services.email import send_trip_booking_email
+# from app.models.user import users_table
+# from app.services.email import send_trip_booking_email
 from app.models.commute import (
     TripCreate,
     TripDetailRead,
@@ -21,9 +21,6 @@ from app.models.commute import (
     trips_table,
 )
 from app.models.pagination import PaginatedResponse, build_paginated_response
-
-# Import revenue_subcategories table to validate can_hail
-from app.models.revenue import revenue_subcategories_table
 
 router = APIRouter(prefix="/commute", tags=["commute"])
 
@@ -41,23 +38,6 @@ async def _get_trip_or_404(trip_id: str) -> dict:
     if not row:
         raise HTTPException(status_code=404, detail="Trip not found")
     return dict(row)
-
-
-async def _validate_can_hail(subcategory_id: str) -> None:
-    """Ensure the referenced subcategory has can_hail=True."""
-    query = revenue_subcategories_table.select().where(
-        sa.and_(
-            revenue_subcategories_table.c.id == subcategory_id,
-            revenue_subcategories_table.c.can_hail == True,  # noqa: E712
-        )
-    )
-    row = await database.fetch_one(query)
-    if not row:
-        raise HTTPException(
-            status_code=400,
-            detail="revenue_subcategory_id must reference a subcategory "
-                   "where can_hail is true.",
-        )
 
 
 async def _fetch_seats(trip_id: str) -> list[dict]:
@@ -81,13 +61,9 @@ async def _hydrate(row: dict) -> dict:
 @router.post("", response_model=TripDetailRead, status_code=201)
 async def create_trip(body: TripCreate) -> TripDetailRead:
     """
-    Book a trip. Validates that the subcategory supports hailing.
-    Creates `seat_count` seat rows automatically; pass optional `seats`
+    Book a trip. Creates `seat_count` seat rows automatically; pass optional `seats`
     for named/labelled seats.
     """
-    if body.revenue_subcategory_id is not None:
-        await _validate_can_hail(body.revenue_subcategory_id)
-
     now = dt.datetime.utcnow()
     trip_id = str(uuid.uuid4())
 
@@ -156,24 +132,24 @@ async def create_trip(body: TripCreate) -> TripDetailRead:
         await database.execute_many(trip_seats_table.insert(), seat_rows)
 
     # Send booking confirmation email (errors are logged/swallowed by email service).
-    user_row = await database.fetch_one(
-        users_table.select().where(
-            sa.and_(users_table.c.id == body.user_id, users_table.c.datedeleted.is_(None))
-        )
-    )
-    user_dict = dict(user_row) if user_row else None
-    if user_dict and user_dict.get("email"):
-        from_text = body.start_station or body.start_address or "—"
-        to_text = body.end_station or body.end_address or "—"
-        booking_time_text = starttime.strftime("%Y-%m-%d %H:%M")
-        present_time_text = (starttime - dt.timedelta(minutes=10)).strftime("%Y-%m-%d %H:%M")
-        await send_trip_booking_email(
-            email=str(user_dict["email"]),
-            from_text=str(from_text),
-            to_text=str(to_text),
-            booking_time_text=booking_time_text,
-            present_time_text=present_time_text,
-        )
+    # user_row = await database.fetch_one(
+    #     users_table.select().where(
+    #         sa.and_(users_table.c.id == body.user_id, users_table.c.datedeleted.is_(None))
+    #     )
+    # )
+    # user_dict = dict(user_row) if user_row else None
+    # if user_dict and user_dict.get("email"):
+    #     from_text = body.start_station or body.start_address or "—"
+    #     to_text = body.end_station or body.end_address or "—"
+    #     booking_time_text = starttime.strftime("%Y-%m-%d %H:%M")
+    #     present_time_text = (starttime - dt.timedelta(minutes=10)).strftime("%Y-%m-%d %H:%M")
+    #     await send_trip_booking_email(
+    #         email=str(user_dict["email"]),
+    #         from_text=str(from_text),
+    #         to_text=str(to_text),
+    #         booking_time_text=booking_time_text,
+    #         present_time_text=present_time_text,
+    #     )
 
     row = await _get_trip_or_404(trip_id)
     return TripDetailRead(**await _hydrate(row))
@@ -357,9 +333,6 @@ async def get_trip(trip_id: str) -> TripDetailRead:
 @router.patch("/{trip_id}", response_model=TripRead)
 async def update_trip(trip_id: str, body: TripUpdate) -> TripRead:
     await _get_trip_or_404(trip_id)
-
-    if body.revenue_subcategory_id if hasattr(body, "revenue_subcategory_id") else False:
-        await _validate_can_hail(body.revenue_subcategory_id)  # type: ignore
 
     values = {k: v for k, v in body.model_dump().items() if v is not None and k != "updatedby"}
     # Normalize any datetime updates into naive UTC.

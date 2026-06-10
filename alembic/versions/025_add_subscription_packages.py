@@ -22,6 +22,9 @@ def upgrade() -> None:
     insp = sa.inspect(bind)
     tables = set(insp.get_table_names())
 
+    if "revenue_subcategories" not in tables:
+        return
+
     if "subscription_packages" not in tables:
         op.create_table(
             "subscription_packages",
@@ -39,12 +42,13 @@ def upgrade() -> None:
             sa.ForeignKeyConstraint(["revenue_subcategory_id"], ["revenue_subcategories.id"]),
             sa.PrimaryKeyConstraint("id"),
         )
-    op.execute(
-        sa.text(
-            "CREATE INDEX IF NOT EXISTS ix_subscription_packages_revenue_subcategory_id "
-            "ON subscription_packages (revenue_subcategory_id)"
+    if "subscription_packages" in set(sa.inspect(bind).get_table_names()):
+        op.execute(
+            sa.text(
+                "CREATE INDEX IF NOT EXISTS ix_subscription_packages_revenue_subcategory_id "
+                "ON subscription_packages (revenue_subcategory_id)"
+            )
         )
-    )
 
 
 def downgrade() -> None:

@@ -48,7 +48,7 @@ def create_app() -> FastAPI:
     # Routers
     app.include_router(api_router)
 
-    # Static files (uploads, stages UI, etc.)
+    # Static files (uploads, etc.)
     # Ensure directory exists before mounting so /static routes are always available.
     static_dir = Path(__file__).resolve().parent.parent / "static"
     static_dir.mkdir(parents=True, exist_ok=True)

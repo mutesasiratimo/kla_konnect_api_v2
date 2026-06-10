@@ -10,5 +10,5 @@ async def greet() -> dict[str, str]:
 
     Mirrors the legacy `/` route while clearly indicating that this is v2.
     """
-    return {"message": "Welcome to the Digital Mobility Management Platform API v2"}
+    return {"message": "Welcome to the Kla Konnect Incident Reporting Platform API v2"}
 

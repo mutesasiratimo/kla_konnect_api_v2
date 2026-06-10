@@ -1,4 +1,4 @@
-Generic single-database configuration for DMMP API v2.
+Generic single-database configuration for Kla Konnect API v2.
 
 - DB URL is read from app config (get_settings().DATABASE_URL) in env.py.
 - All models are imported in env.py so target_metadata is populated for autogenerate.

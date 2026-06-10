@@ -22,14 +22,18 @@ LOCATION_COLS = ["district", "county", "subcounty", "parish", "village"]
 def upgrade() -> None:
     for col in LOCATION_COLS:
         op.execute(sa.text(f"ALTER TABLE users ADD COLUMN IF NOT EXISTS {col} VARCHAR"))
-    for col in LOCATION_COLS:
-        op.execute(sa.text(f"ALTER TABLE revenue_streams ADD COLUMN IF NOT EXISTS {col} VARCHAR"))
+    bind = op.get_bind()
+    if "revenue_streams" in set(sa.inspect(bind).get_table_names()):
+        for col in LOCATION_COLS:
+            op.execute(sa.text(f"ALTER TABLE revenue_streams ADD COLUMN IF NOT EXISTS {col} VARCHAR"))
 
 
 def downgrade() -> None:
-    for col in reversed(LOCATION_COLS):
-        op.execute(
-            sa.text(f"ALTER TABLE revenue_streams DROP COLUMN IF EXISTS {col}")
-        )
+    bind = op.get_bind()
+    if "revenue_streams" in set(sa.inspect(bind).get_table_names()):
+        for col in reversed(LOCATION_COLS):
+            op.execute(
+                sa.text(f"ALTER TABLE revenue_streams DROP COLUMN IF EXISTS {col}")
+            )
     for col in reversed(LOCATION_COLS):
         op.execute(sa.text(f"ALTER TABLE users DROP COLUMN IF EXISTS {col}"))

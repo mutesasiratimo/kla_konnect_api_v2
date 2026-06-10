@@ -39,32 +39,6 @@ PERMISSIONS: List[str] = [
     "locations:delete",
     "locations:search",
 
-    # Revenue
-    "revenue_categories:create",
-    "revenue_categories:read",
-    "revenue_categories:update",
-    "revenue_categories:delete",
-    "revenue_subcategories:create",
-    "revenue_subcategories:read",
-    "revenue_subcategories:update",
-    "revenue_subcategories:delete",
-    "revenue_streams:create",
-    "revenue_streams:read",
-    "revenue_streams:update",
-    "revenue_streams:delete",
-    "revenue_streams:onboard",
-    "revenue_subscriptions:create",
-    "revenue_subscriptions:read",
-    "revenue_stream_operators:create",
-    "revenue_stream_operators:read",
-
-    # Stages
-    "stages:create",
-    "stages:read",
-    "stages:update",
-    "stages:delete",
-    "stages:search",
-
     # Commute / trips
     "trips:read",
     "trips:write",
@@ -75,48 +49,6 @@ PERMISSIONS: List[str] = [
     "trip_seats:read",
     "trip_seats:update",
     "trip_seats:delete",
-
-    # Commute travel (cards / beneficiaries / prepaid)
-    "commute_travel_cards:create",
-    "commute_travel_cards:read",
-    "commute_travel_cards:update",
-    "commute_travel_cards:delete",
-    "commute_beneficiaries:create",
-    "commute_beneficiaries:read",
-    "commute_beneficiaries:update",
-    "commute_beneficiaries:delete",
-    "commute_prepaid:credit",
-
-    # Wallets / transactions
-    "wallet:read",
-    "wallet:write",
-    "wallet:create",
-    "wallet:update",
-    "wallet:delete",
-    "wallet:topup",
-    "wallet:deduct",
-    "wallet:adjust",
-    "transactions:create",
-    "transactions:read",
-    "transactions:update",
-    "transactions:delete",
-
-    # Route charts
-    "route_charts:create",
-    "route_charts:read",
-    "route_charts:update",
-    "route_charts:delete",
-    "route_chart_assignments:create",
-    "route_chart_assignments:read",
-    "route_chart_assignments:update",
-    "route_chart_assignments:delete",
-
-    # Payment integrations
-    "payment_integrations:collect",
-    "payment_integrations:send",
-    "payment_integrations:transactions_read",
-    "payment_integrations:webhook",
-    "payment_integrations:validate_phone",
 
     # Incidents
     "incident_categories:create",

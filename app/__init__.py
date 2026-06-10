@@ -1,5 +1,5 @@
 """
-Top-level application package for the Digital Mobility Management Platform (v2).
+Top-level application package for Kla Konnect API (v2).
 
 The FastAPI instance is created in `app.main` and versioned routers
 are registered under `app/api/v1`.

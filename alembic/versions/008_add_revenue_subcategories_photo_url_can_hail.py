@@ -18,6 +18,9 @@ depends_on: Union[str, Sequence[str], None] = None
 
 
 def upgrade() -> None:
+    bind = op.get_bind()
+    if "revenue_subcategories" not in set(sa.inspect(bind).get_table_names()):
+        return
     op.execute(sa.text("ALTER TABLE revenue_subcategories ADD COLUMN IF NOT EXISTS photo_url VARCHAR"))
     op.execute(
         sa.text("ALTER TABLE revenue_subcategories ADD COLUMN IF NOT EXISTS can_hail BOOLEAN NOT NULL DEFAULT false")
@@ -25,6 +28,9 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    bind = op.get_bind()
+    if "revenue_subcategories" not in set(sa.inspect(bind).get_table_names()):
+        return
     op.execute(
         sa.text("ALTER TABLE revenue_subcategories DROP COLUMN IF EXISTS can_hail")
     )

@@ -1,4 +1,4 @@
-"""Seed legacy KLA/DMMP users: citizen role by default, superadmin for superadmin@email.com.
+"""Seed legacy KLA/Kla Konnect users: citizen role by default, superadmin for superadmin@email.com.
 
 Revision ID: 031
 Revises: 030

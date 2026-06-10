@@ -117,7 +117,7 @@ class UserCreate(UserBase):
 
 
 class UserUpdate(BaseModel):
-    """Partial update for user profile (photo, attachments, permit)."""
+    """Partial update for user profile (photo, attachments, permit, role, account flags)."""
     full_name: Optional[str] = None
     firstname: Optional[str] = None
     lastothernames: Optional[str] = None
@@ -136,6 +136,9 @@ class UserUpdate(BaseModel):
     subcounty: Optional[str] = None
     parish: Optional[str] = None
     village: Optional[str] = None
+    role_id: Optional[str] = None
+    is_active: Optional[bool] = None
+    is_verified: Optional[bool] = None
 
 
 class UserLogin(BaseModel):

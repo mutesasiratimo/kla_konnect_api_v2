@@ -22,7 +22,10 @@ def upgrade() -> None:
     insp = sa.inspect(bind)
     tables = set(insp.get_table_names())
 
-    if "route_charts" not in tables:
+    can_route_charts = "revenue_subcategories" in tables
+    can_stream_route_links = can_route_charts and "revenue_streams" in tables
+
+    if can_route_charts and "route_charts" not in tables:
         op.create_table(
             "route_charts",
             sa.Column("id", sa.String(), nullable=False),
@@ -43,9 +46,14 @@ def upgrade() -> None:
             sa.ForeignKeyConstraint(["revenue_subcategory_id"], ["revenue_subcategories.id"]),
             sa.PrimaryKeyConstraint("id"),
         )
-    op.execute(sa.text("CREATE INDEX IF NOT EXISTS ix_route_charts_revenue_subcategory_id ON route_charts (revenue_subcategory_id)"))
+    if can_route_charts and "route_charts" in set(sa.inspect(bind).get_table_names()):
+        op.execute(
+            sa.text(
+                "CREATE INDEX IF NOT EXISTS ix_route_charts_revenue_subcategory_id ON route_charts (revenue_subcategory_id)"
+            )
+        )
 
-    if "revenue_stream_route_charts" not in tables:
+    if can_stream_route_links and "revenue_stream_route_charts" not in tables:
         op.create_table(
             "revenue_stream_route_charts",
             sa.Column("id", sa.String(), nullable=False),
@@ -61,18 +69,21 @@ def upgrade() -> None:
             sa.PrimaryKeyConstraint("id"),
             sa.UniqueConstraint("revenue_stream_id", "route_chart_id", name="uq_revenue_stream_route_chart"),
         )
-    op.execute(
-        sa.text(
-            "CREATE INDEX IF NOT EXISTS ix_revenue_stream_route_charts_revenue_stream_id "
-            "ON revenue_stream_route_charts (revenue_stream_id)"
+    if can_stream_route_links and "revenue_stream_route_charts" in set(
+        sa.inspect(bind).get_table_names()
+    ):
+        op.execute(
+            sa.text(
+                "CREATE INDEX IF NOT EXISTS ix_revenue_stream_route_charts_revenue_stream_id "
+                "ON revenue_stream_route_charts (revenue_stream_id)"
+            )
         )
-    )
-    op.execute(
-        sa.text(
-            "CREATE INDEX IF NOT EXISTS ix_revenue_stream_route_charts_route_chart_id "
-            "ON revenue_stream_route_charts (route_chart_id)"
+        op.execute(
+            sa.text(
+                "CREATE INDEX IF NOT EXISTS ix_revenue_stream_route_charts_route_chart_id "
+                "ON revenue_stream_route_charts (route_chart_id)"
+            )
         )
-    )
 
 
 def downgrade() -> None:

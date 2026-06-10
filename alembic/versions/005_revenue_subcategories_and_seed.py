@@ -27,6 +27,10 @@ SEED_SUBCATEGORIES = [
 
 
 def upgrade() -> None:
+    bind = op.get_bind()
+    tables = set(sa.inspect(bind).get_table_names())
+    if "revenue_categories" not in tables or "revenue_streams" not in tables:
+        return
     # Create revenue_subcategories table (IF NOT EXISTS: table may already exist from metadata.create_all)
     op.execute(sa.text("""
         CREATE TABLE IF NOT EXISTS revenue_subcategories (
@@ -72,8 +76,13 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    op.execute(
-        sa.text("ALTER TABLE revenue_streams DROP COLUMN IF EXISTS subcategory_id")
-    )
-    op.execute(sa.text("DROP TABLE IF EXISTS revenue_subcategories"))
-    op.execute(sa.text("DELETE FROM revenue_categories WHERE code = 'TRANSPORT'"))
+    bind = op.get_bind()
+    tables = set(sa.inspect(bind).get_table_names())
+    if "revenue_streams" in tables:
+        op.execute(
+            sa.text("ALTER TABLE revenue_streams DROP COLUMN IF EXISTS subcategory_id")
+        )
+    if "revenue_subcategories" in tables:
+        op.execute(sa.text("DROP TABLE IF EXISTS revenue_subcategories"))
+    if "revenue_categories" in tables:
+        op.execute(sa.text("DELETE FROM revenue_categories WHERE code = 'TRANSPORT'"))

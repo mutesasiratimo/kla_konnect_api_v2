@@ -38,7 +38,6 @@ from app.models.user import (
     users_table,
 )
 from app.models.incident import incidents_table
-from app.models.wallet import wallets_table
 from app.models.pagination import PaginatedResponse, build_paginated_response
 from app.services.email import (
     send_password_reset_email,
@@ -74,33 +73,6 @@ def _hash_code(code: str) -> str:
 def _user_row_to_read(row: dict) -> UserRead:
     allowed = set(UserRead.model_fields)
     return UserRead(**{k: row[k] for k in row.keys() if k in allowed})
-
-
-async def _ensure_wallet_for_user(user_id: str, createdby: str) -> None:
-    """Create a wallet for the user if one doesn't exist (soft-delete safe)."""
-    existing = await database.fetch_one(
-        wallets_table.select().where(
-            sa.and_(wallets_table.c.user_id == user_id, wallets_table.c.datedeleted.is_(None))
-        )
-    )
-    if existing:
-        return
-
-    wallet_id = str(uuid.uuid4())
-    now = dt.datetime.utcnow()
-    await database.execute(
-        wallets_table.insert().values(
-            id=wallet_id,
-            user_id=user_id,
-            balance=0.0,
-            currency="UGX",
-            status="1",
-            datecreated=now,
-            createdby=createdby,
-            dateupdated=now,
-            updatedby=createdby,
-        )
-    )
 
 
 async def _resolve_role_with_permissions(role_id: str) -> tuple[dict, list[str]]:
@@ -205,12 +177,10 @@ async def register_user(payload: UserCreate) -> UserRead:
         )
     )
 
-    await _ensure_wallet_for_user(user_id=user_id, createdby=payload.email)
-
     # Send TFA via email and SMS
     await send_verification_email(payload.email, tfa_code)
     if payload.phone:
-        await send_sms(payload.phone, f"Your DMMP verification code is {tfa_code}")
+        await send_sms(payload.phone, f"Your Kla Konnect verification code is {tfa_code}")
 
     created = await database.fetch_one(
         users_table.select().where(users_table.c.id == user_id)
@@ -369,7 +339,7 @@ async def forgot_password(payload: ForgotPasswordRequest) -> dict:
 
     await send_password_reset_email(user["email"], code)
     if user["phone"]:
-        await send_sms(user["phone"], f"Your DMMP password reset code is {code}")
+        await send_sms(user["phone"], f"Your Kla Konnect password reset code is {code}")
 
     return {"detail": "If an account exists for this email, a code has been sent."}
 
@@ -523,9 +493,47 @@ async def get_user_by_id(user_id: str) -> UserRead:
     return _user_row_to_read(dict(row))
 
 
+async def _sync_user_role_link(user_id: str, role_id: str | None, actor: str, now: dt.datetime) -> None:
+    """Keep user_roles_table in sync with users.role_id."""
+    existing_link = await database.fetch_one(
+        user_roles_table.select().where(
+            sa.and_(
+                user_roles_table.c.user_id == user_id,
+                user_roles_table.c.datedeleted.is_(None),
+            )
+        )
+    )
+    if role_id is None:
+        if existing_link:
+            await database.execute(
+                user_roles_table.update()
+                .where(user_roles_table.c.id == existing_link["id"])
+                .values(datedeleted=now, dateupdated=now, updatedby=actor)
+            )
+        return
+    if existing_link:
+        await database.execute(
+            user_roles_table.update()
+            .where(user_roles_table.c.id == existing_link["id"])
+            .values(role_id=role_id, dateupdated=now, updatedby=actor)
+        )
+    else:
+        await database.execute(
+            user_roles_table.insert().values(
+                id=str(uuid.uuid4()),
+                user_id=user_id,
+                role_id=role_id,
+                datecreated=now,
+                createdby=actor,
+                dateupdated=now,
+                updatedby=actor,
+            )
+        )
+
+
 @router.patch("/{user_id}", response_model=UserRead)
 async def update_user(user_id: str, payload: UserUpdate) -> UserRead:
-    """Update user profile: photo, ID/permit attachments, has_permit, permit_expiry_date, permit_no."""
+    """Update user profile (photo, attachments, permit), role assignment, and account flags."""
     row = await database.fetch_one(
         users_table.select().where(
             sa.and_(
@@ -543,12 +551,19 @@ async def update_user(user_id: str, payload: UserUpdate) -> UserRead:
         update_data["permit_expiry_date"] = to_utc_naive(
             to_utc_aware(update_data["permit_expiry_date"])
         )
-    now = utc_now()
-    update_data["dateupdated"] = to_utc_naive(now)
+    role_in_payload = "role_id" in update_data
+    new_role_id = update_data.get("role_id")
+    if role_in_payload and new_role_id is not None:
+        await _resolve_role_with_permissions(new_role_id)
+    now = to_utc_naive(utc_now())
+    update_data["dateupdated"] = now
     update_data["updatedby"] = row["email"]
-    await database.execute(
-        users_table.update().where(users_table.c.id == user_id).values(**update_data)
-    )
+    async with database.transaction():
+        await database.execute(
+            users_table.update().where(users_table.c.id == user_id).values(**update_data)
+        )
+        if role_in_payload:
+            await _sync_user_role_link(user_id, new_role_id, row["email"], now)
     updated = await database.fetch_one(users_table.select().where(users_table.c.id == user_id))
     return _user_row_to_read(dict(updated))
 
@@ -629,32 +644,7 @@ async def assign_user_role(user_id: str, payload: UserRoleAssignRequest) -> Logi
             .where(users_table.c.id == user_id)
             .values(role_id=payload.role_id, dateupdated=now, updatedby=actor)
         )
-        existing_link = await database.fetch_one(
-            user_roles_table.select().where(
-                sa.and_(
-                    user_roles_table.c.user_id == user_id,
-                    user_roles_table.c.datedeleted.is_(None),
-                )
-            )
-        )
-        if existing_link:
-            await database.execute(
-                user_roles_table.update()
-                .where(user_roles_table.c.id == existing_link["id"])
-                .values(role_id=payload.role_id, dateupdated=now, updatedby=actor)
-            )
-        else:
-            await database.execute(
-                user_roles_table.insert().values(
-                    id=str(uuid.uuid4()),
-                    user_id=user_id,
-                    role_id=payload.role_id,
-                    datecreated=now,
-                    createdby=actor,
-                    dateupdated=now,
-                    updatedby=actor,
-                )
-            )
+        await _sync_user_role_link(user_id, payload.role_id, actor, now)
 
     return LoginRoleInfo(
         id=role_row["id"],

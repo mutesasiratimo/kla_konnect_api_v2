@@ -18,6 +18,9 @@ depends_on: Union[str, Sequence[str], None] = None
 
 
 def upgrade() -> None:
+    bind = op.get_bind()
+    if "revenue_streams" not in set(sa.inspect(bind).get_table_names()):
+        return
     # PostgreSQL: ADD COLUMN IF NOT EXISTS (idempotent)
     for col_sql in [
         "ADD COLUMN IF NOT EXISTS category_subtype_id VARCHAR",
@@ -70,6 +73,9 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    bind = op.get_bind()
+    if "revenue_streams" not in set(sa.inspect(bind).get_table_names()):
+        return
     for col in (
         "type", "purpose", "stage_id", "division_id", "address_long", "address_lat",
         "model", "engine_no", "engine_hp", "logbook_no", "color", "permit_no",

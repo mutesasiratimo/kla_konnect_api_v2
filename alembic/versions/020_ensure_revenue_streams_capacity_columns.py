@@ -20,6 +20,9 @@ depends_on: Union[str, Sequence[str], None] = None
 
 
 def upgrade() -> None:
+    bind = op.get_bind()
+    if "revenue_streams" not in set(sa.inspect(bind).get_table_names()):
+        return
     op.execute(sa.text("ALTER TABLE revenue_streams ADD COLUMN IF NOT EXISTS capacity INTEGER"))
     op.execute(
         sa.text(
@@ -29,5 +32,8 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    bind = op.get_bind()
+    if "revenue_streams" not in set(sa.inspect(bind).get_table_names()):
+        return
     op.execute(sa.text("ALTER TABLE revenue_streams DROP COLUMN IF EXISTS reserved_buffer"))
     op.execute(sa.text("ALTER TABLE revenue_streams DROP COLUMN IF EXISTS capacity"))

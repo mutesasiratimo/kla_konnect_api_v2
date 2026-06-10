@@ -1,4 +1,4 @@
-# Kubernetes — DMMP API v2
+# Kubernetes — Kla Konnect API v2
 
 Run the **same container image** as locally, with replicas, health checks, and config from a **single manifest**.
 

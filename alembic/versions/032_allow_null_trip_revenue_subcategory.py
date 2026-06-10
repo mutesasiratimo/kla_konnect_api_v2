@@ -18,11 +18,16 @@ depends_on: Union[str, Sequence[str], None] = None
 
 
 def upgrade() -> None:
+    bind = op.get_bind()
+    if "trips" not in set(sa.inspect(bind).get_table_names()):
+        return
     op.alter_column("trips", "revenue_subcategory_id", existing_type=sa.String(), nullable=True)
 
 
 def downgrade() -> None:
     bind = op.get_bind()
+    if "trips" not in set(sa.inspect(bind).get_table_names()):
+        return
     null_count = bind.execute(
         sa.text("SELECT COUNT(*) FROM trips WHERE revenue_subcategory_id IS NULL")
     ).scalar()

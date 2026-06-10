@@ -849,3 +849,362 @@ def chart_block(
 def ensure_export_row_cap(row_count: int, max_rows: int = MAX_EXPORT_ROWS) -> None:
     if row_count > max_rows:
         raise ValueError(f"Result has {row_count} rows; max export is {max_rows}. Narrow the date range.")
+
+
+# ----- User rollups (effective role = COALESCE(user_roles.role_id, users.role_id)) -----
+
+
+def _users_from_effective_role() -> Any:
+    return users_table.outerjoin(
+        user_roles_table,
+        sa.and_(
+            user_roles_table.c.user_id == users_table.c.id,
+            user_roles_table.c.datedeleted.is_(None),
+        ),
+    )
+
+
+async def count_users_by_effective_role(role_id: str) -> int:
+    """Distinct active users whose effective role matches ``role_id``."""
+    eff = _effective_role_id_column()
+    row = await database.fetch_one(
+        sa.select(sa.func.count(sa.distinct(users_table.c.id)))
+        .select_from(_users_from_effective_role())
+        .where(sa.and_(users_table.c.datedeleted.is_(None), eff == role_id))
+    )
+    return int(row[0] or 0) if row else 0
+
+
+async def count_users_by_effective_role_active_since(role_id: str, since_naive: dt.datetime) -> int:
+    eff = _effective_role_id_column()
+    row = await database.fetch_one(
+        sa.select(sa.func.count(sa.distinct(users_table.c.id)))
+        .select_from(_users_from_effective_role())
+        .where(
+            sa.and_(
+                users_table.c.datedeleted.is_(None),
+                eff == role_id,
+                users_table.c.last_auth_at.is_not(None),
+                users_table.c.last_auth_at >= since_naive,
+            )
+        )
+    )
+    return int(row[0] or 0) if row else 0
+
+
+# ----- Incident engagement (views / likes / dislikes) -----
+
+
+def _engagement_conds(
+    start_naive: dt.datetime | None,
+    end_exclusive_naive: dt.datetime | None,
+    *,
+    include_city_reports: bool = True,
+    include_pending: bool = False,
+    city_report_only: bool | None = None,
+) -> list:
+    if city_report_only is True:
+        conds = incident_base_conds(
+            start_naive,
+            end_exclusive_naive,
+            include_city_reports=True,
+            include_pending=include_pending,
+        )
+        conds.append(incidents_table.c.iscityreport.is_(True))
+        return conds
+    if city_report_only is False:
+        conds = incident_base_conds(
+            start_naive,
+            end_exclusive_naive,
+            include_city_reports=True,
+            include_pending=include_pending,
+        )
+        conds.append(incidents_table.c.iscityreport.is_(False))
+        return conds
+    return incident_base_conds(
+        start_naive,
+        end_exclusive_naive,
+        include_city_reports=include_city_reports,
+        include_pending=include_pending,
+    )
+
+
+async def incident_engagement_summary(
+    start_naive: dt.datetime | None,
+    end_exclusive_naive: dt.datetime | None,
+    *,
+    include_city_reports: bool = True,
+    include_pending: bool = False,
+    city_report_only: bool | None = None,
+) -> dict[str, Any]:
+    conds = _engagement_conds(
+        start_naive,
+        end_exclusive_naive,
+        include_city_reports=include_city_reports,
+        include_pending=include_pending,
+        city_report_only=city_report_only,
+    )
+    row = await database.fetch_one(
+        sa.select(
+            sa.func.count().label("incident_count"),
+            sa.func.coalesce(sa.func.sum(incidents_table.c.views_count), 0).label("total_views"),
+            sa.func.coalesce(sa.func.sum(incidents_table.c.likes_count), 0).label("total_likes"),
+            sa.func.coalesce(sa.func.sum(incidents_table.c.dislikes_count), 0).label("total_dislikes"),
+        )
+        .select_from(incidents_table)
+        .where(sa.and_(*conds))
+    )
+    if not row:
+        return {
+            "incident_count": 0,
+            "total_views": 0,
+            "total_likes": 0,
+            "total_dislikes": 0,
+            "net_sentiment": 0,
+        }
+    n = int(row["incident_count"] or 0)
+    tv = int(row["total_views"] or 0)
+    tl = int(row["total_likes"] or 0)
+    td = int(row["total_dislikes"] or 0)
+    return {
+        "incident_count": n,
+        "total_views": tv,
+        "total_likes": tl,
+        "total_dislikes": td,
+        "net_sentiment": tl - td,
+        "avg_views_per_incident": round(tv / n, 2) if n else 0.0,
+    }
+
+
+async def incident_engagement_by_incident_rows(
+    start_naive: dt.datetime | None,
+    end_exclusive_naive: dt.datetime | None,
+    *,
+    include_city_reports: bool = True,
+    include_pending: bool = False,
+    city_report_only: bool | None = None,
+    top_n: int = 50,
+    order_by: Literal["views", "likes", "dislikes", "created"] = "views",
+) -> list[dict[str, Any]]:
+    conds = _engagement_conds(
+        start_naive,
+        end_exclusive_naive,
+        include_city_reports=include_city_reports,
+        include_pending=include_pending,
+        city_report_only=city_report_only,
+    )
+    order_col = {
+        "views": incidents_table.c.views_count,
+        "likes": incidents_table.c.likes_count,
+        "dislikes": incidents_table.c.dislikes_count,
+        "created": incidents_table.c.datecreated,
+    }[order_by]
+    tn = clamp_top_n(top_n)
+    rows = await database.fetch_all(
+        sa.select(
+            incidents_table.c.id,
+            incidents_table.c.name,
+            incidents_table.c.views_count,
+            incidents_table.c.likes_count,
+            incidents_table.c.dislikes_count,
+            incidents_table.c.iscityreport,
+            incidents_table.c.status,
+            incidents_table.c.incident_category_id,
+            incidents_table.c.datecreated,
+        )
+        .where(sa.and_(*conds))
+        .order_by(order_col.desc(), incidents_table.c.id.asc())
+        .limit(tn)
+    )
+    return [
+        {
+            "incident_id": str(r["id"]),
+            "name": str(r["name"]),
+            "views_count": int(r["views_count"] or 0),
+            "likes_count": int(r["likes_count"] or 0),
+            "dislikes_count": int(r["dislikes_count"] or 0),
+            "iscityreport": bool(r["iscityreport"]),
+            "status": str(r["status"]) if r["status"] is not None else None,
+            "incident_category_id": str(r["incident_category_id"]),
+            "datecreated": r["datecreated"].isoformat() if r["datecreated"] else None,
+            "net_sentiment": int(r["likes_count"] or 0) - int(r["dislikes_count"] or 0),
+        }
+        for r in rows
+    ]
+
+
+async def count_incidents_for_engagement_export(
+    start_naive: dt.datetime | None,
+    end_exclusive_naive: dt.datetime | None,
+    *,
+    include_city_reports: bool = True,
+    include_pending: bool = False,
+    city_report_only: bool | None = None,
+) -> int:
+    conds = _engagement_conds(
+        start_naive,
+        end_exclusive_naive,
+        include_city_reports=include_city_reports,
+        include_pending=include_pending,
+        city_report_only=city_report_only,
+    )
+    return await count_incidents(conds)
+
+
+async def incident_engagement_export_rows(
+    start_naive: dt.datetime | None,
+    end_exclusive_naive: dt.datetime | None,
+    *,
+    include_city_reports: bool = True,
+    include_pending: bool = False,
+    city_report_only: bool | None = None,
+    order_by: Literal["views", "likes", "dislikes", "created"] = "views",
+    limit: int = MAX_EXPORT_ROWS,
+) -> list[dict[str, Any]]:
+    conds = _engagement_conds(
+        start_naive,
+        end_exclusive_naive,
+        include_city_reports=include_city_reports,
+        include_pending=include_pending,
+        city_report_only=city_report_only,
+    )
+    order_col = {
+        "views": incidents_table.c.views_count,
+        "likes": incidents_table.c.likes_count,
+        "dislikes": incidents_table.c.dislikes_count,
+        "created": incidents_table.c.datecreated,
+    }[order_by]
+    lim = max(1, min(int(limit), MAX_EXPORT_ROWS))
+    rows = await database.fetch_all(
+        sa.select(
+            incidents_table.c.id,
+            incidents_table.c.name,
+            incidents_table.c.views_count,
+            incidents_table.c.likes_count,
+            incidents_table.c.dislikes_count,
+            incidents_table.c.iscityreport,
+            incidents_table.c.status,
+            incidents_table.c.incident_category_id,
+            incidents_table.c.datecreated,
+        )
+        .where(sa.and_(*conds))
+        .order_by(order_col.desc(), incidents_table.c.id.asc())
+        .limit(lim)
+    )
+    return [
+        {
+            "incident_id": str(r["id"]),
+            "name": str(r["name"]),
+            "views_count": int(r["views_count"] or 0),
+            "likes_count": int(r["likes_count"] or 0),
+            "dislikes_count": int(r["dislikes_count"] or 0),
+            "iscityreport": bool(r["iscityreport"]),
+            "status": str(r["status"]) if r["status"] is not None else None,
+            "incident_category_id": str(r["incident_category_id"]),
+            "datecreated": r["datecreated"].isoformat() if r["datecreated"] else None,
+            "net_sentiment": int(r["likes_count"] or 0) - int(r["dislikes_count"] or 0),
+        }
+        for r in rows
+    ]
+
+
+async def incident_feedback_by_category_rows(
+    start_naive: dt.datetime | None,
+    end_exclusive_naive: dt.datetime | None,
+    *,
+    include_city_reports: bool = True,
+    include_pending: bool = False,
+    city_report_only: bool | None = None,
+    top_n: int | None = None,
+) -> list[dict[str, Any]]:
+    conds = _engagement_conds(
+        start_naive,
+        end_exclusive_naive,
+        include_city_reports=include_city_reports,
+        include_pending=include_pending,
+        city_report_only=city_report_only,
+    )
+    join_stmt = incidents_table.join(
+        incident_categories_table,
+        incidents_table.c.incident_category_id == incident_categories_table.c.id,
+    )
+    likes_sum = sa.func.coalesce(sa.func.sum(incidents_table.c.likes_count), 0)
+    dislikes_sum = sa.func.coalesce(sa.func.sum(incidents_table.c.dislikes_count), 0)
+    q = (
+        sa.select(
+            incident_categories_table.c.id.label("category_id"),
+            incident_categories_table.c.name.label("category_name"),
+            sa.func.count().label("incident_count"),
+            likes_sum.label("total_likes"),
+            dislikes_sum.label("total_dislikes"),
+        )
+        .select_from(join_stmt)
+        .where(sa.and_(*conds))
+        .group_by(incident_categories_table.c.id, incident_categories_table.c.name)
+        .order_by((likes_sum + dislikes_sum).desc())
+    )
+    if top_n is not None:
+        q = q.limit(clamp_top_n(top_n))
+    rows = await database.fetch_all(q)
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        tl = int(r["total_likes"] or 0)
+        td = int(r["total_dislikes"] or 0)
+        out.append(
+            {
+                "category_id": str(r["category_id"]),
+                "label": str(r["category_name"]),
+                "category_name": str(r["category_name"]),
+                "incident_count": int(r["incident_count"] or 0),
+                "total_likes": tl,
+                "total_dislikes": td,
+                "net_sentiment": tl - td,
+            }
+        )
+    return out
+
+
+async def incident_feedback_summary_extra(
+    start_naive: dt.datetime | None,
+    end_exclusive_naive: dt.datetime | None,
+    *,
+    include_city_reports: bool = True,
+    include_pending: bool = False,
+    city_report_only: bool | None = None,
+) -> dict[str, Any]:
+    """Counts of incidents that received at least one like or dislike (counters > 0)."""
+    conds = _engagement_conds(
+        start_naive,
+        end_exclusive_naive,
+        include_city_reports=include_city_reports,
+        include_pending=include_pending,
+        city_report_only=city_report_only,
+    )
+    row_l = await database.fetch_one(
+        sa.select(sa.func.count())
+        .select_from(incidents_table)
+        .where(sa.and_(*conds, incidents_table.c.likes_count > 0))
+    )
+    row_d = await database.fetch_one(
+        sa.select(sa.func.count())
+        .select_from(incidents_table)
+        .where(sa.and_(*conds, incidents_table.c.dislikes_count > 0))
+    )
+    row_any = await database.fetch_one(
+        sa.select(sa.func.count())
+        .select_from(incidents_table)
+        .where(
+            sa.and_(
+                *conds,
+                sa.or_(
+                    incidents_table.c.likes_count > 0,
+                    incidents_table.c.dislikes_count > 0,
+                ),
+            )
+        )
+    )
+    return {
+        "incidents_with_any_reaction": int(row_any[0] or 0) if row_any else 0,
+        "incidents_with_likes": int(row_l[0] or 0) if row_l else 0,
+        "incidents_with_dislikes": int(row_d[0] or 0) if row_d else 0,
+    }

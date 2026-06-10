@@ -20,13 +20,12 @@ from app.models.user import users_table
 from app.services.email import (
     send_incident_assigned_email,
     send_incident_status_change_email,
-    send_onboard_revenue_stream_email,
 )
 from app.services.sms import send_sms as _send_sms
 
 logger = logging.getLogger(__name__)
 
-# Match drammp_api / kcca_kla_connect_api: cloud-platform scope is what those apps use for FCM v1.
+# Match legacy Kla Konnect apps: cloud-platform scope is used for FCM v1.
 # Include firebase.messaging as well for narrower IAM setups.
 _FCM_OAUTH_SCOPES: tuple[str, ...] = (
     "https://www.googleapis.com/auth/cloud-platform",
@@ -103,7 +102,7 @@ def is_fcm_v1_configured() -> bool:
 
 
 async def _fcm_v1_access_token(creds: service_account.Credentials) -> str:
-    """Refresh access token (same pattern as drammp_api get_access_token: refresh each send)."""
+    """Refresh access token (refresh each send before FCM v1 request)."""
 
     def _refresh() -> None:
         creds.refresh(GoogleAuthRequest())
@@ -268,57 +267,6 @@ async def _get_user_contact(user_id: str) -> dict[str, str | None]:
     }
 
 
-async def notify_revenue_stream_onboard(
-    owner_id: str,
-    operator_id: str,
-    stream_name: str,
-    is_same_person: bool,
-) -> None:
-    """
-    Send onboarding notifications to owner and operator.
-    If owner and operator are the same person, send one consolidated message.
-    """
-    title = "Revenue stream onboarded"
-    body_same = (
-        f"Your revenue stream \"{stream_name}\" has been onboarded. "
-        "You are registered as both owner and operator."
-    )
-    body_owner = f"You have been registered as owner of the revenue stream \"{stream_name}\"."
-    body_operator = f"You have been registered as operator of the revenue stream \"{stream_name}\"."
-
-    if is_same_person:
-        contact = await _get_user_contact(owner_id)
-        if contact["email"]:
-            await send_onboard_revenue_stream_email(
-                contact["email"], stream_name, body_same
-            )
-        if contact["phone"]:
-            await send_sms(contact["phone"], body_same)
-        if contact.get("fcm_token"):
-            await send_fcm(contact["fcm_token"], title, body_same)
-        return
-
-    owner_contact = await _get_user_contact(owner_id)
-    if owner_contact["email"]:
-        await send_onboard_revenue_stream_email(
-            owner_contact["email"], stream_name, body_owner
-        )
-    if owner_contact["phone"]:
-        await send_sms(owner_contact["phone"], body_owner)
-    if owner_contact.get("fcm_token"):
-        await send_fcm(owner_contact["fcm_token"], title, body_owner)
-
-    operator_contact = await _get_user_contact(operator_id)
-    if operator_contact["email"]:
-        await send_onboard_revenue_stream_email(
-            operator_contact["email"], stream_name, body_operator
-        )
-    if operator_contact["phone"]:
-        await send_sms(operator_contact["phone"], body_operator)
-    if operator_contact.get("fcm_token"):
-        await send_fcm(operator_contact["fcm_token"], title, body_operator)
-
-
 async def notify_incident_status_change(
     *,
     reporter_user_id: str | None,
@@ -342,7 +290,7 @@ async def notify_incident_status_change(
         "4": "archived",
     }
     label = label_map.get(str(new_status), str(new_status))
-    title = "Incident update"
+    title = "Kla Konnect — Incident update"
     short_id = incident_id[:8] if len(incident_id) >= 8 else incident_id
     address_text = (incident_address or "").strip() or "Location not specified"
     date_text = ""
@@ -379,7 +327,9 @@ async def notify_incident_status_change(
         except Exception as e:
             logger.warning("Incident status email failed: %s", e)
     if contact["phone"]:
-        sms_body = f'{body} Address: {address_text}' + (f' Date: {date_text}' if date_text else "")
+        sms_body = (
+            f"[Kla Konnect] {body} Address: {address_text}" + (f" Date: {date_text}" if date_text else "")
+        )
         await send_sms(contact["phone"], sms_body)
     if contact.get("fcm_token"):
         await send_fcm(
@@ -411,7 +361,7 @@ async def notify_incident_assigned_to_users(
     base = (getattr(settings, "FRONTEND_APP_URL", None) or "").strip().rstrip("/")
     cta_url = f"{base}/incidents/{incident_id}" if base else ""
     addr_display = (address or "").strip() or "Location not specified"
-    title = "Incident assigned"
+    title = "Kla Konnect — Incident assigned"
     body = f"A new {category_name} incident at {addr_display} has been assigned to you."
 
     for uid in user_ids:

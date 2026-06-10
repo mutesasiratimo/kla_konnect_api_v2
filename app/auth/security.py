@@ -25,7 +25,7 @@ _ONBOARDING_EMPTY_PASSWORD_PEPPER = "dmmp:onboarding:no-password:v1"
 
 def hash_onboarding_password(plain: Optional[str]) -> str:
     """
-    Hash password for vehicle/revenue onboarding when the client sends no password.
+    Hash password for onboarding when the client sends no password.
     None or "" is stored as a hash of a fixed internal string (not user-facing), so
     normal login with an empty password still fails until the user sets a real password.
     """

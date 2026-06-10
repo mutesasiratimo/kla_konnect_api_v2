@@ -112,24 +112,6 @@ async def send_welcome_email(email: str, full_name: str | None = None) -> None:
     await _safe_send(_do)
 
 
-async def send_onboard_revenue_stream_email(
-    email: str, stream_name: str, message: str
-) -> None:
-    """Send revenue stream onboarding notification email."""
-
-    async def _do():
-        message_schema = MessageSchema(
-            subject="Revenue stream onboarded",
-            recipients=[email],
-            template_body={"stream_name": stream_name, "message": message},
-            subtype=MessageType.html,
-        )
-        fm = FastMail(conf)
-        await fm.send_message(message_schema, template_name="onboard_revenue_stream.html")
-
-    await _safe_send(_do)
-
-
 async def send_trip_booking_email(
     email: str,
     from_text: str,
@@ -141,14 +123,14 @@ async def send_trip_booking_email(
 
     async def _do():
         message_schema = MessageSchema(
-            subject="Trip booked successfully",
+            subject="Trip booked successfully — Kla Konnect",
             recipients=[email],
             template_body={
                 "from_text": from_text,
                 "to_text": to_text,
                 "booking_time_text": booking_time_text,
                 "present_time_text": present_time_text,
-                "ignore_text": "You can safely ignore this message if you did not make a booking.",
+                "ignore_text": "You can safely ignore this message if you did not make a booking via Kla Konnect.",
             },
             subtype=MessageType.html,
         )

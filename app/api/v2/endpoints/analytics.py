@@ -9,13 +9,11 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from fastapi.responses import Response
 from pydantic import BaseModel
 
-from app.api.v2.endpoints.revenue import _build_subcategory_compliance_summary, _is_stream_compliant
 from app.auth.deps import get_current_user_id
 from app.core.config import get_settings
 from app.core.datetime_utils import to_utc_aware, to_utc_naive, utc_now
 from app.db.database import database
 from app.models.incident import incident_categories_table, incidents_table
-from app.models.revenue import revenue_streams_table
 from app.models.user import users_table
 from app.services import analytics_incidents as inc_an
 
@@ -61,7 +59,7 @@ def _include_city_reports_flag(
 
 
 def _reporter_hash_salt() -> str:
-    key = (get_settings().JWT_SECRET_KEY or "dmmp-analytics")[:64]
+    key = (get_settings().JWT_SECRET_KEY or "kla-konnect-analytics")[:64]
     return hashlib.sha256(key.encode()).hexdigest()[:32]
 
 
@@ -89,15 +87,6 @@ def _pie_chart_spec() -> dict[str, Any]:
     }
 
 
-class DashboardTotals(BaseModel):
-    total_registered: int
-    total_compliant: int
-    total_uncompliant: int
-    total_revenue_collected: float
-    total_arrears: float
-    overall_compliance_rate: float
-
-
 class DashboardIncidentStats(BaseModel):
     total: int
     pending: int
@@ -110,12 +99,8 @@ class DashboardIncidentStats(BaseModel):
 class DashboardUserStats(BaseModel):
     total: int
     active_last_30_days: int
-
-
-class DashboardRevenueStreamStats(BaseModel):
-    total: int
-    compliant: int
-    pending: int
+    citizens_total: int
+    citizens_active_last_30_days: int
 
 
 def _validate_date_range(from_date: dt.datetime | None, to_date: dt.datetime | None) -> None:
@@ -139,99 +124,6 @@ def _incident_filters(
     if not include_pending:
         conds.append(incidents_table.c.status != "0")
     return conds
-
-
-@router.get("/dashboard/subscriptions/summary")
-async def dashboard_subscriptions_summary(
-    from_date: dt.datetime | None = Query(None),
-    to_date: dt.datetime | None = Query(None),
-    as_of: dt.datetime | None = Query(None),
-    _user_id: str = Depends(get_current_user_id),
-) -> dict:
-    _validate_date_range(from_date, to_date)
-    rows = await _build_subcategory_compliance_summary(from_date=from_date, to_date=to_date, at_time=as_of)
-    total_registered = sum(r.total_registered for r in rows)
-    total_compliant = sum(r.total_compliant for r in rows)
-    total_uncompliant = sum(r.total_uncompliant for r in rows)
-    total_revenue_collected = round(sum(r.revenue_collected for r in rows), 2)
-    total_arrears = round(sum(r.arrears for r in rows), 2)
-    overall_compliance_rate = round((total_compliant / total_registered) * 100, 2) if total_registered else 0.0
-    return {
-        "totals": DashboardTotals(
-            total_registered=total_registered,
-            total_compliant=total_compliant,
-            total_uncompliant=total_uncompliant,
-            total_revenue_collected=total_revenue_collected,
-            total_arrears=total_arrears,
-            overall_compliance_rate=overall_compliance_rate,
-        ),
-        "by_subcategory": rows,
-    }
-
-
-@router.get("/charts/subscriptions/compliance-by-subcategory")
-async def chart_compliance_by_subcategory(
-    from_date: dt.datetime | None = Query(None),
-    to_date: dt.datetime | None = Query(None),
-    as_of: dt.datetime | None = Query(None),
-    _user_id: str = Depends(get_current_user_id),
-) -> dict:
-    _validate_date_range(from_date, to_date)
-    rows = await _build_subcategory_compliance_summary(from_date=from_date, to_date=to_date, at_time=as_of)
-    return {
-        "labels": [r.subcategory_name for r in rows],
-        "series": {
-            "registered": [r.total_registered for r in rows],
-            "compliant": [r.total_compliant for r in rows],
-            "uncompliant": [r.total_uncompliant for r in rows],
-            "compliance_rate": [r.compliance_rate for r in rows],
-            "revenue_collected": [r.revenue_collected for r in rows],
-            "arrears": [r.arrears for r in rows],
-        },
-    }
-
-
-@router.get("/export/subscriptions")
-async def export_subscriptions_summary(
-    format: str = Query("json", pattern="^(json|csv)$"),
-    from_date: dt.datetime | None = Query(None),
-    to_date: dt.datetime | None = Query(None),
-    as_of: dt.datetime | None = Query(None),
-    _user_id: str = Depends(get_current_user_id),
-):
-    _validate_date_range(from_date, to_date)
-    rows = await _build_subcategory_compliance_summary(from_date=from_date, to_date=to_date, at_time=as_of)
-    if format == "json":
-        return {"items": rows, "count": len(rows)}
-
-    output = io.StringIO()
-    writer = csv.writer(output)
-    writer.writerow(
-        [
-            "subcategory_id",
-            "subcategory_name",
-            "total_registered",
-            "total_compliant",
-            "total_uncompliant",
-            "compliance_rate",
-            "revenue_collected",
-            "arrears",
-        ]
-    )
-    for r in rows:
-        writer.writerow(
-            [
-                r.subcategory_id,
-                r.subcategory_name,
-                r.total_registered,
-                r.total_compliant,
-                r.total_uncompliant,
-                r.compliance_rate,
-                r.revenue_collected,
-                r.arrears,
-            ]
-        )
-    return _csv_attachment(output.getvalue(), "subscriptions-summary.csv")
 
 
 @router.get("/dashboard-summary-stats")
@@ -296,40 +188,28 @@ async def dashboard_summary_stats(
         )
     )
     active_users = int(active_row[0]) if active_row and active_row[0] is not None else 0
-    users_obj = DashboardUserStats(total=total_users, active_last_30_days=active_users)
 
-    # Revenue streams
-    stream_conds = [revenue_streams_table.c.datedeleted.is_(None)]
-    if from_date is not None:
-        stream_conds.append(revenue_streams_table.c.datecreated >= to_utc_naive(to_utc_aware(from_date)))
-    if to_date is not None:
-        stream_conds.append(revenue_streams_table.c.datecreated <= to_utc_naive(to_utc_aware(to_date)))
-    streams = await database.fetch_all(revenue_streams_table.select().where(sa.and_(*stream_conds)))
-    total_streams = len(streams)
-    compliant = 0
-    for s in streams:
-        _, is_compliant, _, _ = await _is_stream_compliant(
-            s["id"], from_date=from_date, to_date=to_date, at_time=as_of_dt
-        )
-        if is_compliant:
-            compliant += 1
-    if "status" in revenue_streams_table.c.keys():
-        pending_row = await database.fetch_one(
-            sa.select(sa.func.count()).select_from(revenue_streams_table).where(
-                sa.and_(*stream_conds, revenue_streams_table.c.status == "0")
-            )
-        )
-        pending_streams = int(pending_row[0]) if pending_row and pending_row[0] is not None else 0
+    citizen_role_id = await inc_an.resolve_role_id_for_user_type("citizen")
+    if citizen_role_id:
+        citizens_total = await inc_an.count_users_by_effective_role(citizen_role_id)
+        citizens_active = await inc_an.count_users_by_effective_role_active_since(citizen_role_id, active_cutoff)
     else:
-        pending_streams = max(total_streams - compliant, 0)
-    streams_obj = DashboardRevenueStreamStats(total=total_streams, compliant=compliant, pending=pending_streams)
+        citizens_total = 0
+        citizens_active = 0
+
+    users_obj = DashboardUserStats(
+        total=total_users,
+        active_last_30_days=active_users,
+        citizens_total=citizens_total,
+        citizens_active_last_30_days=citizens_active,
+    )
 
     return {
         "incidents": incidents_obj,
         "users": users_obj,
-        "revenue_streams": streams_obj,
         "meta": {
             "as_of": as_of_dt.isoformat(),
+            "citizen_role_configured": citizen_role_id is not None,
             "incident_status_mapping": {
                 "0": "pending",
                 "1": "live",
@@ -361,13 +241,258 @@ async def dashboard_summary_stats_export(
         _user_id=_user_id,
     )
     lines = ["section,metric,value"]
-    for section in ("incidents", "users", "revenue_streams"):
+    for section in ("incidents", "users"):
         block = d[section]
         data = block.model_dump() if hasattr(block, "model_dump") else block
         for k, v in data.items():
             lines.append(f"{section},{k},{v}")
     lines.append(f"meta,as_of,{d['meta']['as_of']}")
+    lines.append(f"meta,citizen_role_configured,{d['meta'].get('citizen_role_configured', '')}")
     return _csv_attachment("\n".join(lines), "dashboard-summary-stats.csv")
+
+
+# --- Engagement & feedback (views / likes / dislikes per incident or city alert) ---
+
+
+@router.get(
+    "/incidents/engagement",
+    summary="Per-post views and reaction counters (incidents and city alerts)",
+)
+async def incidents_engagement(
+    start_date: dt.date | None = Query(None),
+    end_date: dt.date | None = Query(None),
+    from_date: dt.datetime | None = Query(None),
+    to_date: dt.datetime | None = Query(None),
+    include_city_reports: str | None = Query("true"),
+    include_pending: bool = Query(False),
+    city_reports_only: bool | None = Query(
+        None,
+        description="True: only city-alert posts. False: only non-city incidents. Omitted: use include_city_reports.",
+    ),
+    top_n: int | None = Query(None, ge=1, le=inc_an.MAX_TOP_N),
+    order_by: Literal["views", "likes", "dislikes", "created"] = Query(
+        "views", description="Sort order for the per-incident list."
+    ),
+    _user_id: str = Depends(get_current_user_id),
+) -> dict[str, Any]:
+    sn, en = _resolve_range_or_422(start_date, end_date, from_date, to_date)
+    icr = _include_city_reports_flag(include_city_reports, default=True)
+    tn = inc_an.clamp_top_n(top_n)
+    summary = await inc_an.incident_engagement_summary(
+        sn, en, include_city_reports=icr, include_pending=include_pending, city_report_only=city_reports_only
+    )
+    by_incident = await inc_an.incident_engagement_by_incident_rows(
+        sn,
+        en,
+        include_city_reports=icr,
+        include_pending=include_pending,
+        city_report_only=city_reports_only,
+        top_n=tn,
+        order_by=order_by,
+    )
+    return {
+        "summary": summary,
+        "by_incident": by_incident,
+        "meta": {
+            "top_n": tn,
+            "order_by": order_by,
+            "include_city_reports": icr,
+            "city_reports_only": city_reports_only,
+        },
+    }
+
+
+@router.get("/incidents/engagement/export")
+async def incidents_engagement_export(
+    start_date: dt.date | None = Query(None),
+    end_date: dt.date | None = Query(None),
+    from_date: dt.datetime | None = Query(None),
+    to_date: dt.datetime | None = Query(None),
+    include_city_reports: str | None = Query("true"),
+    include_pending: bool = Query(False),
+    city_reports_only: bool | None = Query(None),
+    order_by: Literal["views", "likes", "dislikes", "created"] = Query("views"),
+    _user_id: str = Depends(get_current_user_id),
+):
+    sn, en = _resolve_range_or_422(start_date, end_date, from_date, to_date)
+    icr = _include_city_reports_flag(include_city_reports, default=True)
+    n = await inc_an.count_incidents_for_engagement_export(
+        sn, en, include_city_reports=icr, include_pending=include_pending, city_report_only=city_reports_only
+    )
+    try:
+        inc_an.ensure_export_row_cap(n)
+    except ValueError as e:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(e)) from e
+    rows = await inc_an.incident_engagement_export_rows(
+        sn,
+        en,
+        include_city_reports=icr,
+        include_pending=include_pending,
+        city_report_only=city_reports_only,
+        order_by=order_by,
+    )
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(
+        [
+            "incident_id",
+            "name",
+            "views_count",
+            "likes_count",
+            "dislikes_count",
+            "net_sentiment",
+            "iscityreport",
+            "status",
+            "incident_category_id",
+            "datecreated",
+        ]
+    )
+    for r in rows:
+        w.writerow(
+            [
+                r.get("incident_id"),
+                r.get("name"),
+                r.get("views_count"),
+                r.get("likes_count"),
+                r.get("dislikes_count"),
+                r.get("net_sentiment"),
+                r.get("iscityreport"),
+                r.get("status"),
+                r.get("incident_category_id"),
+                r.get("datecreated"),
+            ]
+        )
+    return _csv_attachment(buf.getvalue(), "incidents-engagement.csv")
+
+
+@router.get(
+    "/incidents/feedback/summary",
+    summary="Positive vs negative feedback totals (likes / dislikes) in scope",
+)
+async def incidents_feedback_summary(
+    start_date: dt.date | None = Query(None),
+    end_date: dt.date | None = Query(None),
+    from_date: dt.datetime | None = Query(None),
+    to_date: dt.datetime | None = Query(None),
+    include_city_reports: str | None = Query("true"),
+    include_pending: bool = Query(False),
+    city_reports_only: bool | None = Query(None),
+    _user_id: str = Depends(get_current_user_id),
+) -> dict[str, Any]:
+    sn, en = _resolve_range_or_422(start_date, end_date, from_date, to_date)
+    icr = _include_city_reports_flag(include_city_reports, default=True)
+    base = await inc_an.incident_engagement_summary(
+        sn, en, include_city_reports=icr, include_pending=include_pending, city_report_only=city_reports_only
+    )
+    extra = await inc_an.incident_feedback_summary_extra(
+        sn, en, include_city_reports=icr, include_pending=include_pending, city_report_only=city_reports_only
+    )
+    return {
+        "totals": {**base, **extra},
+        "meta": {
+            "positive_feedback_label": "likes (reactions)",
+            "negative_feedback_label": "dislikes (reactions)",
+            "include_city_reports": icr,
+            "city_reports_only": city_reports_only,
+        },
+    }
+
+
+@router.get("/incidents/feedback/by-category")
+async def incidents_feedback_by_category(
+    start_date: dt.date | None = Query(None),
+    end_date: dt.date | None = Query(None),
+    from_date: dt.datetime | None = Query(None),
+    to_date: dt.datetime | None = Query(None),
+    include_city_reports: str | None = Query("true"),
+    include_pending: bool = Query(False),
+    city_reports_only: bool | None = Query(None),
+    top_n: int | None = Query(None, ge=1, le=inc_an.MAX_TOP_N),
+    _user_id: str = Depends(get_current_user_id),
+) -> dict[str, Any]:
+    sn, en = _resolve_range_or_422(start_date, end_date, from_date, to_date)
+    icr = _include_city_reports_flag(include_city_reports, default=True)
+    tn = inc_an.clamp_top_n(top_n) if top_n is not None else None
+    rows = await inc_an.incident_feedback_by_category_rows(
+        sn,
+        en,
+        include_city_reports=icr,
+        include_pending=include_pending,
+        city_report_only=city_reports_only,
+        top_n=tn,
+    )
+    return {
+        "chart": _bar_chart_spec("label", "net_sentiment"),
+        "data": rows,
+        "meta": {"top_n": tn, "value_note": "Chart uses net_sentiment (likes - dislikes) per category."},
+    }
+
+
+@router.get("/incidents/feedback/by-category/export")
+async def incidents_feedback_by_category_export(
+    start_date: dt.date | None = Query(None),
+    end_date: dt.date | None = Query(None),
+    from_date: dt.datetime | None = Query(None),
+    to_date: dt.datetime | None = Query(None),
+    include_city_reports: str | None = Query("true"),
+    include_pending: bool = Query(False),
+    city_reports_only: bool | None = Query(None),
+    _user_id: str = Depends(get_current_user_id),
+):
+    sn, en = _resolve_range_or_422(start_date, end_date, from_date, to_date)
+    icr = _include_city_reports_flag(include_city_reports, default=True)
+    rows = await inc_an.incident_feedback_by_category_rows(
+        sn, en, include_city_reports=icr, include_pending=include_pending, city_report_only=city_reports_only, top_n=None
+    )
+    try:
+        inc_an.ensure_export_row_cap(len(rows))
+    except ValueError as e:
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(e)) from e
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(
+        ["category_id", "category_name", "incident_count", "total_likes", "total_dislikes", "net_sentiment"]
+    )
+    for r in rows:
+        w.writerow(
+            [
+                r.get("category_id"),
+                r.get("category_name"),
+                r.get("incident_count"),
+                r.get("total_likes"),
+                r.get("total_dislikes"),
+                r.get("net_sentiment"),
+            ]
+        )
+    return _csv_attachment(buf.getvalue(), "incidents-feedback-by-category.csv")
+
+
+@router.get("/incidents/feedback/summary/export")
+async def incidents_feedback_summary_export(
+    start_date: dt.date | None = Query(None),
+    end_date: dt.date | None = Query(None),
+    from_date: dt.datetime | None = Query(None),
+    to_date: dt.datetime | None = Query(None),
+    include_city_reports: str | None = Query("true"),
+    include_pending: bool = Query(False),
+    city_reports_only: bool | None = Query(None),
+    _user_id: str = Depends(get_current_user_id),
+):
+    sn, en = _resolve_range_or_422(start_date, end_date, from_date, to_date)
+    icr = _include_city_reports_flag(include_city_reports, default=True)
+    base = await inc_an.incident_engagement_summary(
+        sn, en, include_city_reports=icr, include_pending=include_pending, city_report_only=city_reports_only
+    )
+    extra = await inc_an.incident_feedback_summary_extra(
+        sn, en, include_city_reports=icr, include_pending=include_pending, city_report_only=city_reports_only
+    )
+    merged = {**base, **extra}
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    w.writerow(["metric", "value"])
+    for k, v in merged.items():
+        w.writerow([k, v])
+    return _csv_attachment(buf.getvalue(), "incidents-feedback-summary.csv")
 
 
 async def _build_incidents_vs_time_dict(
@@ -1430,7 +1555,8 @@ async def analytics_export_unified(
             "incidents_overview | incidents_by_category | incidents_hotspots | incidents_time_series | "
             "dashboard_summary | incidents_vs_time | resolution_time | categories_performance | users_activity | "
             "frequency_by_category | frequency_by_subcategory | frequency_repeat_locations | "
-            "frequency_by_reporter | frequency_by_hour | frequency_by_dow | frequency_trending"
+            "frequency_by_reporter | frequency_by_hour | frequency_by_dow | frequency_trending | "
+            "incidents_engagement | incidents_feedback_by_category | incidents_feedback_summary"
         ),
     ),
     start_date: dt.date | None = Query(None),
@@ -1449,6 +1575,13 @@ async def analytics_export_unified(
     min_count_threshold: int = Query(5, ge=1, le=500),
     min_incidents: int = Query(2, ge=2, le=1000),
     iscityreport: bool | None = Query(None, description="For incidents_vs_time export only."),
+    city_reports_only: bool | None = Query(
+        None,
+        description="For engagement / feedback exports: restrict to city alerts (true) or non-city (false).",
+    ),
+    order_by: Literal["views", "likes", "dislikes", "created"] = Query(
+        "views", description="For incidents_engagement export: sort column."
+    ),
     _user_id: str = Depends(get_current_user_id),
 ):
     """Dispatch to the same CSV builders as dedicated /export routes."""
@@ -1529,6 +1662,40 @@ async def analytics_export_unified(
     if t == "frequency_trending":
         return await frequency_trending_export(
             start_date, end_date, from_date, to_date, include_city_reports, include_pending, top_n, reporter_district, _user_id,
+        )
+    if t == "incidents_engagement":
+        return await incidents_engagement_export(
+            start_date=start_date,
+            end_date=end_date,
+            from_date=from_date,
+            to_date=to_date,
+            include_city_reports=include_city_reports,
+            include_pending=include_pending,
+            city_reports_only=city_reports_only,
+            order_by=order_by,
+            _user_id=_user_id,
+        )
+    if t == "incidents_feedback_by_category":
+        return await incidents_feedback_by_category_export(
+            start_date=start_date,
+            end_date=end_date,
+            from_date=from_date,
+            to_date=to_date,
+            include_city_reports=include_city_reports,
+            include_pending=include_pending,
+            city_reports_only=city_reports_only,
+            _user_id=_user_id,
+        )
+    if t == "incidents_feedback_summary":
+        return await incidents_feedback_summary_export(
+            start_date=start_date,
+            end_date=end_date,
+            from_date=from_date,
+            to_date=to_date,
+            include_city_reports=include_city_reports,
+            include_pending=include_pending,
+            city_reports_only=city_reports_only,
+            _user_id=_user_id,
         )
     raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=f"Unknown export type: {type}")
 

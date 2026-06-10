@@ -42,18 +42,16 @@ trips_table = sa.Table(
     sa.Column(
         "revenue_subcategory_id",
         sa.String,
-        sa.ForeignKey("revenue_subcategories.id"),
         nullable=True,
         index=True,
-        comment="Must reference a subcategory where can_hail=true",
+        comment="Optional legacy service/subcategory id (no Kla Konnect revenue catalog)",
     ),
     sa.Column(
         "stream_id",
         sa.String,
-        sa.ForeignKey("revenue_streams.id"),
         nullable=True,
         index=True,
-        comment="The vehicle / revenue stream used for this trip",
+        comment="Optional route or service identifier for the trip",
     ),
     sa.Column(
         "operator_id",
@@ -68,7 +66,7 @@ trips_table = sa.Table(
         sa.String,
         nullable=True,
         index=True,
-        comment="FK to route_charts table (future module)",
+        comment="Optional route chart reference",
     ),
 
     # ── Pricing ───────────────────────────────────────────────────────────────

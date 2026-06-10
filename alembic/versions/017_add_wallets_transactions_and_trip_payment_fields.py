@@ -18,18 +18,19 @@ depends_on: Union[str, Sequence[str], None] = None
 
 
 def upgrade() -> None:
-    op.execute(
-        sa.text(
-            "ALTER TABLE trips ADD COLUMN IF NOT EXISTS estimate_cost NUMERIC(12,2)"
-        )
-    )
-    op.execute(
-        sa.text("ALTER TABLE trips ADD COLUMN IF NOT EXISTS payment_method VARCHAR(30)")
-    )
-
     bind = op.get_bind()
     insp = sa.inspect(bind)
     tables = set(insp.get_table_names())
+
+    if "trips" in tables:
+        op.execute(
+            sa.text(
+                "ALTER TABLE trips ADD COLUMN IF NOT EXISTS estimate_cost NUMERIC(12,2)"
+            )
+        )
+        op.execute(
+            sa.text("ALTER TABLE trips ADD COLUMN IF NOT EXISTS payment_method VARCHAR(30)")
+        )
 
     if "wallets" not in tables:
         op.create_table(
@@ -95,6 +96,8 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    bind = op.get_bind()
+    tables = set(sa.inspect(bind).get_table_names())
     op.execute(sa.text("DROP INDEX IF EXISTS ix_transactions_trip_id"))
     op.execute(sa.text("DROP INDEX IF EXISTS ix_transactions_user_id"))
     op.execute(sa.text("DROP INDEX IF EXISTS ix_transactions_wallet_id"))
@@ -103,5 +106,6 @@ def downgrade() -> None:
     op.execute(sa.text("DROP INDEX IF EXISTS ix_wallets_user_id"))
     op.execute(sa.text("DROP TABLE IF EXISTS wallets"))
 
-    op.execute(sa.text("ALTER TABLE trips DROP COLUMN IF EXISTS payment_method"))
-    op.execute(sa.text("ALTER TABLE trips DROP COLUMN IF EXISTS estimate_cost"))
+    if "trips" in tables:
+        op.execute(sa.text("ALTER TABLE trips DROP COLUMN IF EXISTS payment_method"))
+        op.execute(sa.text("ALTER TABLE trips DROP COLUMN IF EXISTS estimate_cost"))

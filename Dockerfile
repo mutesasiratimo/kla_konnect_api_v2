@@ -1,4 +1,4 @@
-# Start from Python 3.12 slim, as in the legacy DMMP API
+# Start from Python 3.12 slim, as in the legacy Kla Konnect API
 FROM python:3.12-slim
 
 # Service account JSON at repo root (commit it for a self-contained image). Override at build time if the filename differs.

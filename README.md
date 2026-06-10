@@ -1,6 +1,6 @@
-# Digital Mobility Management Platform API (v2)
+# Kla Konnect Incident Reporting Platform API (v2)
 
-This is a revised/modernized FastAPI implementation of the **Digital Mobility Management Platform**, inspired by the original `kcca_dmmp_api`. It is meant to manage:
+This is a revised/modernized FastAPI implementation of the **Kla Konnect Incident Reporting Platform**, inspired by the original `kcca_dmmp_api`. It is meant to manage:
 
 - Registration of automobiles operating in the city
 - Riders and owners
@@ -38,7 +38,7 @@ The API will be available at `http://127.0.0.1:8000`. All application routes are
 
 Configuration is handled via environment variables (see `app/core/config.py`):
 
-- `PROJECT_NAME` – API title (defaults to "Digital Mobility Management Platform API v2")
+- `PROJECT_NAME` – API title (defaults to "Kla Konnect Incident Reporting Platform API v2")
 - `API_PREFIX` – Main API prefix (defaults to `/api/v2`)
 - `DATABASE_URL` – Database connection string
 - Mail and auth-related settings (e.g. `MAIL_USERNAME`, `JWT_SECRET_KEY`) will be added as the corresponding features are ported.
