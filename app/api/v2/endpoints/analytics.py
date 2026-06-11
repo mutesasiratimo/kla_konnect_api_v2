@@ -33,6 +33,60 @@ def _csv_attachment(content: str, filename: str, bom: bool = True) -> Response:
     )
 
 
+def _xlsx_attachment(
+    rows: list[list[Any]],
+    filename: str,
+    header_rows: set[int] | None = None,
+) -> Response:
+    """Build an .xlsx attachment. Rows listed in ``header_rows`` (default: first row) are bold."""
+    from openpyxl import Workbook
+    from openpyxl.styles import Font
+    from openpyxl.utils import get_column_letter
+
+    bold_rows = header_rows if header_rows is not None else {0}
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "Report"
+    bold = Font(bold=True)
+    col_widths: dict[int, int] = {}
+    for i, row in enumerate(rows):
+        ws.append(row)
+        for j, cell_value in enumerate(row):
+            width = len(str(cell_value)) if cell_value is not None else 0
+            col_widths[j] = max(col_widths.get(j, 0), width)
+        if i in bold_rows:
+            for cell in ws[i + 1]:
+                cell.font = bold
+    for j, width in col_widths.items():
+        ws.column_dimensions[get_column_letter(j + 1)].width = min(max(width + 2, 10), 60)
+    buf = io.BytesIO()
+    wb.save(buf)
+    return Response(
+        content=buf.getvalue(),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+ExportFormat = Literal["csv", "xlsx"]
+
+
+def _table_attachment(
+    rows: list[list[Any]],
+    filename_base: str,
+    fmt: ExportFormat = "csv",
+    header_rows: set[int] | None = None,
+) -> Response:
+    """Render tabular rows as a CSV or XLSX (bold headers) attachment."""
+    if fmt == "xlsx":
+        return _xlsx_attachment(rows, f"{filename_base}.xlsx", header_rows)
+    buf = io.StringIO()
+    w = csv.writer(buf)
+    for row in rows:
+        w.writerow(row)
+    return _csv_attachment(buf.getvalue(), f"{filename_base}.csv")
+
+
 def _resolve_range_or_422(
     start_date: dt.date | None,
     end_date: dt.date | None,
@@ -711,6 +765,7 @@ async def incidents_overview_export(
     include_city_reports: str | None = Query("true"),
     include_pending: bool = Query(True),
     reporter_district: str | None = Query(None),
+    format: ExportFormat = Query("csv"),
     _user_id: str = Depends(get_current_user_id),
 ):
     sn, en = _resolve_range_or_422(start_date, end_date, from_date, to_date)
@@ -718,10 +773,17 @@ async def incidents_overview_export(
     kpis = await inc_an.overview_kpis(
         sn, en, include_city_reports=icr, include_pending=include_pending, reporter_district=reporter_district
     )
-    lines = ["metric,value", f"total_incidents,{kpis['total_incidents']}", f"city_reports,{kpis['city_reports_in_scope']}"]
+    rows: list[list[Any]] = [
+        ["metric", "value"],
+        ["total_incidents", kpis["total_incidents"]],
+        ["city_reports", kpis["city_reports_in_scope"]],
+        ["emergency_incidents", kpis["emergency_incidents"]],
+        ["avg_resolution_hours", kpis["avg_resolution_hours"]],
+    ]
+    labels = kpis.get("status_labels", {})
     for k, v in kpis["by_status"].items():
-        lines.append(f"status_{k},{v}")
-    return _csv_attachment("\n".join(lines), "incidents-overview.csv")
+        rows.append([f"status_{labels.get(k, k)}", v])
+    return _table_attachment(rows, "incidents-overview", format)
 
 
 @router.get("/incidents/by-category", summary="Incidents by category (chart JSON)")
@@ -769,6 +831,7 @@ async def incidents_by_category_export(
     top_n: int | None = Query(None, ge=1, le=inc_an.MAX_TOP_N),
     category_id: str | None = Query(None),
     reporter_district: str | None = Query(None),
+    format: ExportFormat = Query("csv"),
     _user_id: str = Depends(get_current_user_id),
 ):
     sn, en = _resolve_range_or_422(start_date, end_date, from_date, to_date)
@@ -782,12 +845,10 @@ async def incidents_by_category_export(
         inc_an.ensure_export_row_cap(len(rows))
     except ValueError as e:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(e)) from e
-    buf = io.StringIO()
-    w = csv.writer(buf)
-    w.writerow(["category_id", "label", "value"])
+    table: list[list[Any]] = [["category_id", "label", "value"]]
     for r in rows:
-        w.writerow([r.get("category_id"), r.get("label"), r.get("value")])
-    return _csv_attachment(buf.getvalue(), "incidents-by-category.csv")
+        table.append([r.get("category_id"), r.get("label"), r.get("value")])
+    return _table_attachment(table, "incidents-by-category", format)
 
 
 @router.get("/incidents/hotspots", summary="Top incident locations by address")
@@ -831,6 +892,7 @@ async def incidents_hotspots_export(
     include_pending: bool = Query(False),
     top_n: int | None = Query(None, ge=1, le=inc_an.MAX_TOP_N),
     reporter_district: str | None = Query(None),
+    format: ExportFormat = Query("csv"),
     _user_id: str = Depends(get_current_user_id),
 ):
     sn, en = _resolve_range_or_422(start_date, end_date, from_date, to_date)
@@ -843,12 +905,10 @@ async def incidents_hotspots_export(
         inc_an.ensure_export_row_cap(len(rows))
     except ValueError as e:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(e)) from e
-    buf = io.StringIO()
-    w = csv.writer(buf)
-    w.writerow(["address", "incident_count"])
+    table: list[list[Any]] = [["address", "incident_count"]]
     for r in rows:
-        w.writerow([r.get("address"), r.get("value")])
-    return _csv_attachment(buf.getvalue(), "incidents-hotspots.csv")
+        table.append([r.get("address"), r.get("value")])
+    return _table_attachment(table, "incidents-hotspots", format)
 
 
 @router.get("/incidents/time-series", summary="Incidents over time (bucketed)")
@@ -885,6 +945,7 @@ async def incidents_time_series_export(
     include_city_reports: str | None = Query("true"),
     include_pending: bool = Query(False),
     reporter_district: str | None = Query(None),
+    format: ExportFormat = Query("csv"),
     _user_id: str = Depends(get_current_user_id),
 ):
     sn, en = _resolve_range_or_422(start_date, end_date, from_date, to_date)
@@ -896,12 +957,10 @@ async def incidents_time_series_export(
         inc_an.ensure_export_row_cap(len(rows))
     except ValueError as e:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(e)) from e
-    buf = io.StringIO()
-    w = csv.writer(buf)
-    w.writerow(["bucket_label", "count"])
+    table: list[list[Any]] = [["bucket_label", "count"]]
     for r in rows:
-        w.writerow([r.get("label"), r.get("value")])
-    return _csv_attachment(buf.getvalue(), "incidents-time-series.csv")
+        table.append([r.get("label"), r.get("value")])
+    return _table_attachment(table, "incidents-time-series", format)
 
 
 @router.get("/incidents/resolution-time", summary="Resolution time distribution & averages")
@@ -931,19 +990,20 @@ async def incidents_resolution_time_export(
     from_date: dt.datetime | None = Query(None),
     to_date: dt.datetime | None = Query(None),
     include_city_reports: str | None = Query("true"),
+    format: ExportFormat = Query("csv"),
     _user_id: str = Depends(get_current_user_id),
 ):
     sn, en = _resolve_range_or_422(start_date, end_date, from_date, to_date)
     icr = _include_city_reports_flag(include_city_reports, default=True)
     stats = await inc_an.resolution_time_stats(sn, en, include_city_reports=icr)
-    buf = io.StringIO()
-    w = csv.writer(buf)
-    w.writerow(["metric", "value"])
-    w.writerow(["resolved_count", stats["resolved_count"]])
-    w.writerow(["avg_resolution_hours", stats["avg_resolution_hours"]])
+    table: list[list[Any]] = [
+        ["metric", "value"],
+        ["resolved_count", stats["resolved_count"]],
+        ["avg_resolution_hours", stats["avg_resolution_hours"]],
+    ]
     for d in stats["distribution"]:
-        w.writerow([f"bucket_{d['label']}", d["value"]])
-    return _csv_attachment(buf.getvalue(), "incidents-resolution-time.csv")
+        table.append([f"bucket_{d['label']}", d["value"]])
+    return _table_attachment(table, "incidents-resolution-time", format)
 
 
 @router.get("/categories/performance", summary="Per-category resolution performance")
@@ -971,6 +1031,7 @@ async def categories_performance_export(
     to_date: dt.datetime | None = Query(None),
     include_city_reports: str | None = Query("true"),
     top_n: int | None = Query(None, ge=1, le=inc_an.MAX_TOP_N),
+    format: ExportFormat = Query("csv"),
     _user_id: str = Depends(get_current_user_id),
 ):
     sn, en = _resolve_range_or_422(start_date, end_date, from_date, to_date)
@@ -981,11 +1042,11 @@ async def categories_performance_export(
         inc_an.ensure_export_row_cap(len(rows))
     except ValueError as e:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(e)) from e
-    buf = io.StringIO()
-    w = csv.writer(buf)
-    w.writerow(["category_id", "label", "total", "resolved", "resolution_rate", "avg_resolution_hours"])
+    table: list[list[Any]] = [
+        ["category_id", "label", "total", "resolved", "resolution_rate", "avg_resolution_hours"]
+    ]
     for r in rows:
-        w.writerow(
+        table.append(
             [
                 r.get("category_id"),
                 r.get("label"),
@@ -995,7 +1056,7 @@ async def categories_performance_export(
                 r.get("avg_resolution_hours"),
             ]
         )
-    return _csv_attachment(buf.getvalue(), "categories-performance.csv")
+    return _table_attachment(table, "categories-performance", format)
 
 
 @router.get("/users/activity", summary="Top reporters by incidents created")
@@ -1017,7 +1078,16 @@ async def users_activity(
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Unknown user_type / role.")
     tn = inc_an.clamp_top_n(top_n)
     rows = await inc_an.users_activity_rows(sn, en, role_id_filter=role_id, top_n=tn)
-    return {"chart": _bar_chart_spec(), "data": rows, "meta": {"top_n": tn, "privacy_note": "user_id is truncated in label."}}
+    summary = await inc_an.users_activity_summary(sn, en, role_id_filter=role_id)
+    return {
+        "chart": _bar_chart_spec(),
+        "data": rows,
+        "total_users": summary["total_users"],
+        "active_users": summary["active_users"],
+        "registration_trend": summary["registration_trend"],
+        "top_contributors": rows,
+        "meta": {"top_n": tn},
+    }
 
 
 @router.get("/users/activity/export")
@@ -1028,6 +1098,7 @@ async def users_activity_export(
     to_date: dt.datetime | None = Query(None),
     user_type: str | None = Query(None),
     top_n: int | None = Query(None, ge=1, le=inc_an.MAX_TOP_N),
+    format: ExportFormat = Query("csv"),
     _user_id: str = Depends(get_current_user_id),
 ):
     sn, en = _resolve_range_or_422(start_date, end_date, from_date, to_date)
@@ -1036,16 +1107,22 @@ async def users_activity_export(
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail="Unknown user_type / role.")
     tn = inc_an.clamp_top_n(top_n)
     rows = await inc_an.users_activity_rows(sn, en, role_id_filter=role_id, top_n=tn)
+    summary = await inc_an.users_activity_summary(sn, en, role_id_filter=role_id)
     try:
         inc_an.ensure_export_row_cap(len(rows))
     except ValueError as e:
         raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(e)) from e
-    buf = io.StringIO()
-    w = csv.writer(buf)
-    w.writerow(["user_id", "incidents_created"])
+    table: list[list[Any]] = [
+        ["metric", "value"],
+        ["total_users", summary["total_users"]],
+        ["active_users", summary["active_users"]],
+        [],
+        ["user_id", "name", "email", "incidents_created"],
+    ]
     for r in rows:
-        w.writerow([r.get("user_id"), r.get("value")])
-    return _csv_attachment(buf.getvalue(), "users-activity.csv")
+        table.append([r.get("user_id"), r.get("name"), r.get("email"), r.get("value")])
+    # Two header rows: the metric header and the contributors header.
+    return _table_attachment(table, "users-activity", format, header_rows={0, 4})
 
 
 # --- Frequency analytics ---

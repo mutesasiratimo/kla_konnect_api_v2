@@ -69,19 +69,34 @@ def _not_deleted():
 
 
 def _not_expired(now_naive: dt.datetime):
-    """Incidents with no enddate or enddate strictly in the future are visible in listings."""
+    """Window not ended: no enddate or enddate strictly after reference time."""
     return sa.or_(
         incidents_table.c.enddate.is_(None),
         incidents_table.c.enddate > now_naive,
     )
 
 
+def _started(now_naive: dt.datetime):
+    """Window has begun: no startdate or startdate at/before reference time."""
+    return sa.or_(
+        incidents_table.c.startdate.is_(None),
+        incidents_table.c.startdate <= now_naive,
+    )
+
+
+def _active_in_window(now_naive: dt.datetime):
+    return sa.and_(_started(now_naive), _not_expired(now_naive))
+
+
 def _visible_incidents(now_naive: dt.datetime):
-    return sa.and_(_not_deleted(), _not_expired(now_naive))
+    return sa.and_(_not_deleted(), _active_in_window(now_naive))
 
 
 def _row_is_valid_for_listing(row: dict) -> bool:
-    """Python-side check (e.g. idempotency) aligned with _not_expired."""
+    """Python-side check (e.g. idempotency) aligned with _active_in_window."""
+    start = row.get("startdate")
+    if start is not None and is_after_utc_now(start):
+        return False
     end = row.get("enddate")
     if end is None:
         return True

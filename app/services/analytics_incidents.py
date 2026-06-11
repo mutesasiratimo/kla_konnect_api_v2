@@ -154,7 +154,8 @@ async def resolve_role_id_for_user_type(user_type: str | None) -> str | None:
 
 
 async def count_incidents(conds: list, from_clause: Any | None = None) -> int:
-    fc = from_clause or incidents_table
+    # SQLAlchemy Table/Join objects cannot be used with `or` (bool clause is undefined).
+    fc = incidents_table if from_clause is None else from_clause
     row = await database.fetch_one(sa.select(sa.func.count()).select_from(fc).where(sa.and_(*conds)))
     return int(row[0] or 0) if row else 0
 
@@ -185,10 +186,18 @@ async def overview_kpis(
     city_reports = await count_incidents(
         base + [incidents_table.c.iscityreport.is_(True)], from_clause
     )
+    emergency = await count_incidents(
+        base + [incidents_table.c.isemergency.is_(True)], from_clause
+    )
+    res_stats = await resolution_time_stats(
+        start_naive, end_exclusive_naive, include_city_reports=include_city_reports
+    )
     return {
         "total_incidents": total,
         "by_status": by_status,
         "city_reports_in_scope": city_reports,
+        "emergency_incidents": emergency,
+        "avg_resolution_hours": res_stats["avg_resolution_hours"],
         "status_labels": {
             "0": "pending",
             "1": "live",
@@ -453,7 +462,9 @@ async def categories_performance_rows(
             incident_categories_table.c.id.label("category_id"),
             incident_categories_table.c.name.label("category_name"),
             sa.func.count().label("total"),
-            sa.func.sum(sa.case((incidents_table.c.status == "2", 1), else_=0)).label("resolved"),
+            sa.func.count()
+            .filter(incidents_table.c.status == "2")
+            .label("resolved"),
             sa.func.avg(
                 sa.case(
                     (
@@ -521,22 +532,94 @@ async def users_activity_rows(
     rows = await database.fetch_all(
         sa.select(
             incidents_table.c.createdby.label("user_id"),
+            users_table.c.full_name.label("full_name"),
+            users_table.c.firstname.label("firstname"),
+            users_table.c.lastothernames.label("lastothernames"),
+            users_table.c.email.label("email"),
             sa.func.count().label("incidents_created"),
         )
         .select_from(join_stmt)
         .where(sa.and_(*conds, users_table.c.datedeleted.is_(None)))
-        .group_by(incidents_table.c.createdby)
+        .group_by(
+            incidents_table.c.createdby,
+            users_table.c.full_name,
+            users_table.c.firstname,
+            users_table.c.lastothernames,
+            users_table.c.email,
+        )
         .order_by(sa.func.count().desc())
         .limit(top_n)
     )
-    return [
-        {
-            "user_id": r["user_id"],
-            "label": str(r["user_id"])[:8] + "…",
-            "value": int(r["incidents_created"]),
-        }
-        for r in rows
-    ]
+    out = []
+    for r in rows:
+        name = (r["full_name"] or "").strip() or " ".join(
+            p for p in [r["firstname"], r["lastothernames"]] if p
+        ).strip()
+        out.append(
+            {
+                "user_id": r["user_id"],
+                "name": name or str(r["user_id"])[:8] + "…",
+                "email": r["email"],
+                "label": name or str(r["user_id"])[:8] + "…",
+                "value": int(r["incidents_created"]),
+                "incident_count": int(r["incidents_created"]),
+            }
+        )
+    return out
+
+
+async def users_activity_summary(
+    start_naive: dt.datetime | None,
+    end_exclusive_naive: dt.datetime | None,
+    *,
+    role_id_filter: str | None = None,
+) -> dict[str, Any]:
+    """User KPIs for the activity report: totals plus registrations per day in window."""
+    eff = _effective_role_id_column()
+    base_from = _users_from_effective_role()
+    conds = [users_table.c.datedeleted.is_(None)]
+    if role_id_filter:
+        conds.append(eff == role_id_filter)
+
+    total_row = await database.fetch_one(
+        sa.select(sa.func.count(sa.distinct(users_table.c.id)))
+        .select_from(base_from)
+        .where(sa.and_(*conds))
+    )
+    active_row = await database.fetch_one(
+        sa.select(sa.func.count(sa.distinct(users_table.c.id)))
+        .select_from(base_from)
+        .where(sa.and_(*conds, users_table.c.is_active.is_(True)))
+    )
+
+    reg_conds = list(conds)
+    if start_naive is not None:
+        reg_conds.append(users_table.c.datecreated >= start_naive)
+    if end_exclusive_naive is not None:
+        reg_conds.append(users_table.c.datecreated < end_exclusive_naive)
+    reg_col = users_table.c.datecreated
+    if _db_is_sqlite():
+        bucket = sa.func.strftime("%Y-%m-%d", reg_col).label("bucket")
+    else:
+        bucket = sa.func.date_trunc("day", reg_col).label("bucket")
+    reg_rows = await database.fetch_all(
+        sa.select(bucket, sa.func.count(sa.distinct(users_table.c.id)).label("count"))
+        .select_from(base_from)
+        .where(sa.and_(*reg_conds))
+        .group_by(bucket)
+        .order_by(bucket)
+    )
+    trend = []
+    for r in reg_rows:
+        b = r["bucket"]
+        label = b.date().isoformat() if isinstance(b, dt.datetime) else str(b)
+        trend.append({"date": label, "count": int(r["count"] or 0)})
+
+    return {
+        "total_users": int(total_row[0] or 0) if total_row else 0,
+        "active_users": int(active_row[0] or 0) if active_row else 0,
+        "registration_trend": trend,
+    }
 
 
 def _previous_window(
