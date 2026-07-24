@@ -1176,6 +1176,12 @@ async def archive_incident(
     body: IncidentStatusPayload,
     user_id: str = Depends(get_current_user_id),
 ) -> IncidentRead:
+    reason = (body.reason or "").strip()
+    if not reason:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Archive reason is required.",
+        )
     prev = await database.fetch_one(incidents_table.select().where(incidents_table.c.id == body.id))
     if not prev:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Incident not found.")
@@ -1186,7 +1192,12 @@ async def archive_incident(
     await database.execute(
         incidents_table.update()
         .where(incidents_table.c.id == body.id)
-        .values(status=IncidentWorkflowStatus.archived.value, updatedby=ub, dateupdated=now_naive)
+        .values(
+            status=IncidentWorkflowStatus.archived.value,
+            archive_reason=reason,
+            updatedby=ub,
+            dateupdated=now_naive,
+        )
     )
     # For recurring incidents, archive all future occurrences in the same series.
     series_id = prev_d.get("series_id")
@@ -1202,7 +1213,12 @@ async def archive_incident(
                     incidents_table.c.datedeleted.is_(None),
                 )
             )
-            .values(status=IncidentWorkflowStatus.archived.value, updatedby=ub, dateupdated=now_naive)
+            .values(
+                status=IncidentWorkflowStatus.archived.value,
+                archive_reason=reason,
+                updatedby=ub,
+                dateupdated=now_naive,
+            )
         )
     row = await database.fetch_one(incidents_table.select().where(incidents_table.c.id == body.id))
     assert row
@@ -1330,10 +1346,19 @@ async def set_incident_state(
     now = utc_now()
     ub = body.updatedby or user_id
     nv = body.status.value
+    values = {"status": nv, "updatedby": ub, "dateupdated": to_utc_naive(now)}
+    if body.status == IncidentWorkflowStatus.archived:
+        reason = (body.reason or "").strip()
+        if not reason:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Archive reason is required.",
+            )
+        values["archive_reason"] = reason
     await database.execute(
         incidents_table.update()
         .where(incidents_table.c.id == body.id)
-        .values(status=nv, updatedby=ub, dateupdated=to_utc_naive(now))
+        .values(**values)
     )
     row = await database.fetch_one(incidents_table.select().where(incidents_table.c.id == body.id))
     assert row

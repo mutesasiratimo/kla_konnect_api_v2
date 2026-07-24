@@ -31,6 +31,7 @@ from app.models.user import (
     Token,
     TokenRefreshRequest,
     UserCreate,
+    UserDeactivatePayload,
     UserLogin,
     UserRead,
     UserRoleAssignRequest,
@@ -429,13 +430,22 @@ async def search_users_live(
     return [_user_row_to_read(dict(row)) for row in rows]
 
 
-@router.get("/deactivate/{user_id}", response_model=dict)
-async def deactivate_user_and_incidents(user_id: str) -> dict:
+@router.post("/deactivate/{user_id}", response_model=dict)
+async def deactivate_user_and_incidents(
+    user_id: str,
+    body: UserDeactivatePayload,
+) -> dict:
     """
-    Deactivate a user account and soft-deactivate incidents reported by that user.
+    Deactivate (archive) a user account and soft-deactivate incidents reported by that user.
 
     Returns 400 (not 404) when the user does not exist.
     """
+    reason = body.reason.strip()
+    if not reason:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Archive reason is required.",
+        )
     user = await database.fetch_one(
         users_table.select().where(
             sa.and_(users_table.c.id == user_id, users_table.c.datedeleted.is_(None))
@@ -445,7 +455,7 @@ async def deactivate_user_and_incidents(user_id: str) -> dict:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="User not found.")
 
     now = to_utc_naive(utc_now())
-    actor = user["email"] or "system"
+    actor = body.updatedby or user["email"] or "system"
 
     async with database.transaction():
         await database.execute(
@@ -453,6 +463,7 @@ async def deactivate_user_and_incidents(user_id: str) -> dict:
             .where(users_table.c.id == user_id)
             .values(
                 is_active=False,
+                archive_reason=reason,
                 dateupdated=now,
                 updatedby=actor,
             )
@@ -467,6 +478,7 @@ async def deactivate_user_and_incidents(user_id: str) -> dict:
             )
             .values(
                 status="4",
+                archive_reason=reason,
                 datedeleted=now,
                 dateupdated=now,
                 updatedby=actor,

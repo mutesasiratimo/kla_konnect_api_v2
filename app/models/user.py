@@ -84,6 +84,7 @@ users_table = sa.Table(
     sa.Column("dateupdated", sa.DateTime, nullable=True),
     sa.Column("updatedby", sa.String, nullable=True),
     sa.Column("datedeleted", sa.DateTime, nullable=True),
+    sa.Column("archive_reason", sa.Text, nullable=True),
 )
 
 
@@ -150,9 +151,17 @@ class UserRead(UserBase):
     id: str
     is_active: bool
     is_verified: bool
+    archive_reason: Optional[str] = None
 
     class Config:
         from_attributes = True
+
+
+class UserDeactivatePayload(BaseModel):
+    """Body for deactivating (archiving) a user account."""
+
+    reason: str = Field(..., min_length=1, description="Reason for deactivating the user.")
+    updatedby: Optional[str] = None
 
 
 class Token(BaseModel):

@@ -122,6 +122,7 @@ incidents_table = sa.Table(
     sa.Column("dateupdated", sa.DateTime, nullable=True),
     sa.Column("updatedby", sa.String, nullable=True),
     sa.Column("status", sa.String, nullable=True),
+    sa.Column("archive_reason", sa.Text, nullable=True),
     sa.Column("datedeleted", sa.DateTime, nullable=True),
     sa.Column("client_request_id", sa.String, nullable=True),
     sa.Column(
@@ -294,6 +295,7 @@ class IncidentRead(IncidentBase):
     reported_by: Optional[UserRead] = None
     dateupdated: Optional[dt.datetime] = None
     updatedby: Optional[str] = None
+    archive_reason: Optional[str] = None
 
     class Config:
         from_attributes = True
@@ -406,12 +408,20 @@ class IncidentStatusPayload(BaseModel):
 
     id: str
     updatedby: Optional[str] = None
+    reason: Optional[str] = Field(
+        default=None,
+        description="Required when archiving; ignored by resolve/restore/reject.",
+    )
 
 
 class IncidentSetStatusPayload(BaseModel):
     id: str
     status: IncidentWorkflowStatus
     updatedby: Optional[str] = None
+    reason: Optional[str] = Field(
+        default=None,
+        description="Required when status is archived.",
+    )
 
 
 class IncidentCategoryTreeNode(IncidentCategoryRead):
